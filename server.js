@@ -114,7 +114,7 @@ if (PERSISTENCIA) {
     revisionIndependiente: String(process.env.REVISION_INDEPENDIENTE || "off").toLowerCase() === "on",
   });
 }
-// Avisos por webhook (n8n u otro): opcional, con ALERTAS_WEBHOOK. Ver server/avisos.js.
+// Avisos por webhook (n8n u otro): opcional. Se configura desde Conciliar → Ajustes → Alertas, o con ALERTAS_WEBHOOK.
 const avisos = persistencia ? require("./server/avisos.js").crearAvisos(persistencia) : null;
 // --- IA para bancos nuevos (opcional). Recibe solo el esqueleto anónimo del extracto (posiciones y
 //     tipos de celda, nunca datos) y propone columnas; la regla del saldo decide en el navegador.

@@ -14,7 +14,7 @@ Todo es lectura: Fulgoria nunca presenta ni modifica nada en ARCA.
 
 ## Configuración
 
-Un admin la hace desde **Conciliar → ARCANUM**: dirección, clave de API y, opcionalmente, el CUIT
+Un admin la hace desde **Conciliar → Ajustes → ARCANUM**: dirección, clave de API y, opcionalmente, el CUIT
 representante. La clave queda cifrada con `DOCS_CLAVE` y no se vuelve a mostrar. También se puede
 configurar desde el `.env`:
 

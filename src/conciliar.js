@@ -531,7 +531,7 @@ function renderFiscal(rec) {
     if (!fisc.length) { el.innerHTML = ""; return; }
     const total = fisc.reduce((s, [id]) => s - rec.movimientos[id].cents, 0);
     el.innerHTML = `<details class="c-card" data-k="fiscal"><summary>${dot("amarillo")}<span class="t">Conciliación fiscal: el banco cobró ${fisc.length === 1 ? "1 retención o percepción" : `${fisc.length} retenciones y percepciones`}</span><span class="num muted">${fmtCents(total)}</span><span class="acts">${btnArcanum}</span><span class="chev">${ICON.chev}</span></summary>
-      <div class="c-card-body"><div class="c-nota">Para saber si se pueden computar, comparalas con lo que el agente informó: soltá <b>Mis Retenciones</b> (ARCA → Mis Retenciones → exportar) o el reporte de <b>SIRCREB</b>${puedeArcanum ? ", o traelas directo de ARCA con ARCANUM" : est.activo && !est.arcanum && puedo("administrar") ? ". También se pueden traer directo de ARCA si configurás ARCANUM (botón ARCANUM, arriba)" : ""}.</div></div></details>`;
+      <div class="c-card-body"><div class="c-nota">Para saber si se pueden computar, comparalas con lo que el agente informó: soltá <b>Mis Retenciones</b> (ARCA → Mis Retenciones → exportar) o el reporte de <b>SIRCREB</b>${puedeArcanum ? ", o traelas directo de ARCA con ARCANUM" : est.activo && !est.arcanum && puedo("administrar") ? ". También se pueden traer directo de ARCA si configurás ARCANUM (Ajustes → ARCANUM, arriba)" : ""}.</div></div></details>`;
     return;
   }
   const filas = Object.values(fz.porImpuesto).map((v) => `<tr><td>${esc(v.nombre)}${v.totalCoincide ? ` <span class="muted">· coincide el total del mes</span>` : ""}</td><td class="num">${fmtCents(v.banco)}</td><td class="num">${fmtCents(v.registro)}</td><td class="num${v.diferencia && !v.totalCoincide ? " bad" : ""}">${fmtCents(v.diferencia)}</td></tr>`).join("");
@@ -1355,8 +1355,8 @@ async function iniciarEstudio() {
   est.activo = true; est.usuario = r.body.usuario; est.rol = r.body.rol || "admin"; est.permisos = r.body.permisos || ["leer", "editar", "preparar", "revisar", "administrar"];
   $("cartera").hidden = false;
   $("nuevoCliente").hidden = $("nuevaCuenta").hidden = !puedo("editar");
-  if (r.body.modoUsuarios === "local" && puedo("administrar")) $("verUsuarios").hidden = false;
-  if (puedo("administrar")) $("verIA").hidden = $("verArcanum").hidden = false;
+  est.modoUsuarios = r.body.modoUsuarios;
+  if (puedo("administrar")) $("verAjustes").hidden = false;
   srv("GET", "/arcanum/estado").then((x) => { est.arcanum = !!(x.ok && x.body.disponible); if (state.rec) renderFiscal(state.rec); });
   $("sesion").textContent = r.body.modoUsuarios === "sin_login" ? "" : `${est.usuario} · ${est.rol}`;
   $("selMes").value = new Date().toISOString().slice(0, 7);
@@ -1613,7 +1613,7 @@ async function abrirUsuarios() {
     toast("Usuario agregado."); abrirUsuarios();
   });
 }
-$("verUsuarios").addEventListener("click", abrirUsuarios);
+
 
 // ---------------- configuración de la IA (solo admin): sin IA, IA local o IA externa
 async function abrirConfigIA() {
@@ -1701,8 +1701,66 @@ async function abrirConfigIA() {
   });
 }
 async function refrescarIA() { iaEstado.disponible = false; await iniciarIA(); if (state.extracto) renderDocs(); }
-$("verIA").addEventListener("click", abrirConfigIA);
-$("verArcanum").addEventListener("click", abrirConfigArcanum);
+$("verAjustes").addEventListener("click", abrirAjustes);
+
+// ---------------- ajustes del estudio (solo admin): todo lo que antes iba en el .env
+async function abrirAjustes() {
+  const [ia, arc, av] = await Promise.all([srv("GET", "/ia/config"), srv("GET", "/arcanum/config"), srv("GET", "/avisos/config")]);
+  const origen = (o) => (o === "panel" ? "configurado acá" : o === "env" ? "desde el .env" : "");
+  const fila = (id, titulo, desc, estado, ok) => `<button class="c-ajuste" data-ajuste="${id}">${dot(ok ? "verde" : "amarillo")}<span><b>${titulo}</b><small>${desc}</small><small class="c-modo-est">${estado}</small></span><span class="chev">${ICON.chev}</span></button>`;
+  const iaV = ia.ok ? ia.body : null, arcV = arc.ok ? arc.body : null, avV = av.ok ? av.body : null;
+  abrirModal("Ajustes del estudio", `<div class="c-ajustes">
+    ${fila("ia", "IA", "Para leer bancos nuevos y sugerir qué es una leyenda.", iaV?.enUso ? `${esc(iaV.enUso.proveedor === "local" ? "IA local" : iaV.proveedores?.[iaV.enUso.proveedor]?.nombre || iaV.enUso.proveedor)} · ${esc(iaV.enUso.modelo)} · ${origen(iaV.origen)}` : "Sin IA", !!iaV?.enUso)}
+    ${fila("arcanum", "ARCANUM", "Traer Mis Retenciones de ARCA para la conciliación fiscal.", arcV?.disponible ? `Conectado a ${esc(arcV.url)} · ${origen(arcV.origen)}` : "Sin conectar: las retenciones se suben a mano", !!arcV?.disponible)}
+    ${fila("avisos", "Alertas por webhook", "Mandar cada alerta nueva y cada cambio de estado de un mes a n8n u otro sistema.", avV?.activo ? `Activo · ${esc(avV.url)} · ${origen(avV.origen)}` : "Apagado: las alertas se ven en el Tablero", !!avV?.activo)}
+    ${est.modoUsuarios === "local" ? fila("usuarios", "Usuarios", "Quién entra y con qué rol.", "", true) : ""}
+  </div><p class="muted" style="font-size:12px">Lo que se configura acá queda guardado en la base (las claves, cifradas) y manda sobre el .env.</p>`);
+  $("modalBody").querySelectorAll("[data-ajuste]").forEach((b) => b.addEventListener("click", () => {
+    const k = b.dataset.ajuste;
+    cerrarModal();
+    ({ ia: abrirConfigIA, arcanum: abrirConfigArcanum, avisos: abrirConfigAvisos, usuarios: abrirUsuarios })[k]();
+  }));
+}
+
+async function abrirConfigAvisos() {
+  const r = await srv("GET", "/avisos/config");
+  if (!r.ok) return toast(r.body.mensaje || "No pude abrir la configuración de las alertas.");
+  const v = r.body;
+  const ev = (k, t) => `<label class="c-check"><input type="checkbox" name="ev" value="${k}"${v.eventos.includes(k) ? " checked" : ""} /> ${t}</label>`;
+  abrirModal("Alertas por webhook", `<p>${v.activo ? `Activo: cada aviso va a <b>${esc(v.url)}</b> (${v.origen === "panel" ? "configurado acá" : "desde el .env"}).` : "Apagado: las alertas se ven solo en el Tablero."}</p>
+    <form class="c-form" id="avForm" autocomplete="off">
+      <label>Dirección del webhook<input name="url" value="${esc(v.url)}" placeholder="https://tu-n8n.com/webhook/fulgoria (vacía = apagado)" /></label>
+      <label>Secreto para firmar (opcional)<input name="secreto" type="password" autocomplete="new-password" placeholder="${v.secreto ? `guardado (${esc(v.secreto)}); dejalo vacío para mantenerlo` : "sin firma"}" /></label>
+      ${v.secreto && v.origen === "panel" ? `<label class="c-check"><input type="checkbox" name="quitarSecreto" /> Quitar el secreto (mandar sin firma)</label>` : ""}
+      <div><div class="muted" style="font-size:12.5px;margin-bottom:4px">Qué se manda</div>
+        ${ev("alerta.nueva", "Cada alerta nueva (diferencias, meses por revisar o sin cerrar, retenciones no informadas, pendientes viejos, respuestas del cliente)")}
+        ${ev("mes.estado", "Cada vez que un mes se prepara, se revisa, se cierra o se reabre")}</div>
+      <p class="muted" style="font-size:12px;margin:0">Fulgoria manda un POST con JSON. Con secreto, cada pedido lleva <code>X-Fulgoria-Firma: sha256=…</code> (HMAC del cuerpo) para verificarlo en n8n. ${v.puedeGuardarSecreto ? "El secreto se guarda cifrado y no se vuelve a mostrar." : "<b>Para guardar un secreto hace falta DOCS_CLAVE en el servidor.</b>"}</p>
+      <div id="avRes" class="c-nota" hidden></div>
+      <div class="modal-acciones">${v.origen === "panel" && v.hayEnv ? `<button type="button" class="btn ghost" id="avEnv">Volver al .env</button>` : ""}<button type="button" class="btn" id="avProbar">Mandar una prueba</button><button class="btn primary" type="submit">Guardar</button></div>
+    </form>`);
+  const f = $("avForm");
+  const datos = () => ({ url: f.url.value.trim(), eventos: [...f.querySelectorAll("input[name=ev]:checked")].map((x) => x.value), ...(f.secreto.value ? { secreto: f.secreto.value } : {}), ...(f.quitarSecreto?.checked ? { quitarSecreto: true } : {}) });
+  const nota = (txt, mal = false) => { const n = $("avRes"); n.hidden = false; n.textContent = txt; n.classList.toggle("bad", mal); };
+  $("avProbar").addEventListener("click", async () => {
+    if (!f.url.value.trim()) return nota("Escribí la dirección del webhook.", true);
+    nota("Mandando una prueba…");
+    const x = await srv("POST", "/avisos/probar", datos());
+    nota(x.ok ? `Llegó: el webhook respondió ${x.body.status}${x.body.firmado ? " (firmado)" : " (sin firma)"}.` : x.body.mensaje || "No llegó.", !x.ok);
+  });
+  $("avEnv")?.addEventListener("click", async () => {
+    const x = await srv("DELETE", "/avisos/config");
+    if (!x.ok) return nota(x.body.mensaje || "No pude volver al .env.", true);
+    cerrarModal(); toast("Las alertas vuelven a tomar la configuración del .env.");
+  });
+  f.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const x = await srv("PUT", "/avisos/config", datos());
+    if (!x.ok) return nota(x.body.mensaje || "No pude guardar.", true);
+    cerrarModal(); refrescarAlertas(0);
+    toast(x.body.activo ? "Alertas por webhook activas." : "Alertas por webhook apagadas.");
+  });
+}
 
 // ---------------- mandos por cuenta
 function guardarMandosCuenta() {

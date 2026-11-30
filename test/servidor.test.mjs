@@ -452,3 +452,36 @@ test("alertas de la cartera: diferencia, por revisar, sin cerrar, fiscal, pendie
   assert.equal(v2.status, 200);
   assert.deepEqual((await mio()).map((x) => x.tipo), ["sin_cerrar"]);
 });
+
+test("webhook de alertas configurable desde la pantalla: solo admin, secreto cifrado que no vuelve, probar", async () => {
+  const { createServer } = await import("node:http");
+  const { createHmac } = await import("node:crypto");
+  const llegaron = [];
+  const hook = createServer((req, res) => { let b = ""; req.on("data", (d) => (b += d)); req.on("end", () => { llegaron.push({ b, firma: req.headers["x-fulgoria-firma"] }); res.end("ok"); }); }).listen(0);
+  const url = `http://127.0.0.1:${hook.address().port}/webhook/fulgoria`;
+  try {
+    const v0 = (await api("GET", "/avisos/config")).body;
+    assert.equal(v0.activo, false);
+    assert.equal((await api("PUT", "/avisos/config", { url: "ftp://x" })).status, 400);
+    const pr = await api("POST", "/avisos/probar", { url, secreto: "clave-n8n-9876" });
+    assert.equal(pr.status, 200, JSON.stringify(pr.body));
+    assert.equal(pr.body.firmado, true);
+    assert.equal(JSON.parse(llegaron[0].b).evento, "prueba");
+    assert.equal(llegaron[0].firma, "sha256=" + createHmac("sha256", "clave-n8n-9876").update(llegaron[0].b).digest("hex"));
+    const g = await api("PUT", "/avisos/config", { url, secreto: "clave-n8n-9876", eventos: ["alerta.nueva", "mes.estado"] });
+    assert.equal(g.status, 200);
+    assert.equal(g.body.activo, true);
+    assert.equal(g.body.secreto, "…9876");
+    assert.ok(!JSON.stringify(g.body).includes("clave-n8n-9876"));
+    assert.equal((await api("GET", "/alertas")).body.webhook, true);
+    // Guardar de nuevo sin secreto conserva el guardado; probar sin datos usa lo guardado.
+    await api("PUT", "/avisos/config", { url, eventos: ["mes.estado"] });
+    const pr2 = await api("POST", "/avisos/probar", {});
+    assert.equal(pr2.body.firmado, true);
+    // URL vacía = apagado desde la pantalla (aunque hubiera .env).
+    const off = await api("PUT", "/avisos/config", { url: "" });
+    assert.equal(off.body.activo, false);
+    assert.equal(off.body.origen, "panel");
+    await api("DELETE", "/avisos/config");
+  } finally { hook.closeAllConnections(); hook.close(); }
+});

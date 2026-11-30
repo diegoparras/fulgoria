@@ -272,6 +272,24 @@ function crearApi(p, { maxDocMB = 25, usuario = () => ({ u: "local", rol: "admin
     }));
   }
 
+  // ---------------- Avisos por webhook (n8n u otro): configura el admin desde la pantalla.
+  if (avisos?.vista) {
+    const conError = (fn) => async (req, res) => { try { res.json(await fn(req)); } catch (e) { mal(res, e.status && e.status < 600 ? e.status : 502, e.message); } };
+    r.get("/avisos/config", exige("administrar"), (req, res) => res.json(avisos.vista()));
+    r.put("/avisos/config", exige("administrar"), express.json({ limit: "16kb" }), conError(async (req) => {
+      const g = avisos.armar(req.body);
+      p.guardarAjuste(u(req), "avisos.config", g);
+      p.evento(u(req), "configurar", "avisos", null, { activo: !!g.url, eventos: g.eventos, secretoNuevo: !!req.body?.secreto });
+      return avisos.vista();
+    }));
+    r.delete("/avisos/config", exige("administrar"), (req, res) => {
+      p.guardarAjuste(u(req), "avisos.config", null);
+      p.evento(u(req), "configurar", "avisos", null, { volverA: ".env" });
+      res.json(avisos.vista());
+    });
+    r.post("/avisos/probar", exige("administrar"), express.json({ limit: "16kb" }), conError((req) => avisos.probar(req.body?.url ? req.body : null)));
+  }
+
   // ---------------- ARCANUM: Mis Retenciones de ARCA. Configura el admin; consulta quien puede editar.
   if (arcanum) {
     const conError = (fn) => async (req, res) => { try { res.json(await fn(req)); } catch (e) { mal(res, e.status && e.status < 600 ? e.status : 502, e.message); } };

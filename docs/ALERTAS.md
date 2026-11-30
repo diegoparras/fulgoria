@@ -20,7 +20,13 @@ API: `GET /api/v1/alertas` → `{ alertas: [{ clave, tipo, nivel, texto, cliente
 
 ## Webhook (n8n u otro)
 
-Con `ALERTAS_WEBHOOK` en el `.env`, Fulgoria manda un `POST` con JSON:
+Un admin lo configura desde **Conciliar → Ajustes → Alertas por webhook**: la dirección, un secreto
+opcional para firmar (queda cifrado con `DOCS_CLAVE` y no se vuelve a mostrar) y qué eventos mandar.
+**Mandar una prueba** envía un evento `prueba` y muestra qué respondió el webhook. Lo configurado ahí
+manda sobre el `.env` (`ALERTAS_WEBHOOK` y `ALERTAS_WEBHOOK_SECRETO`); dejar la dirección vacía lo
+apaga.
+
+Con el webhook activo, Fulgoria manda un `POST` con JSON:
 
 - `alerta.nueva`: una alerta que no estaba en la revisión anterior. Fulgoria revisa cada 15 minutos
   y unos segundos después de cada cambio (guardar un mes, una respuesta del cliente). La primera

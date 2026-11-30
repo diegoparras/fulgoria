@@ -2,7 +2,7 @@
 // percepciones que ARCA tiene informadas para un CUIT (Mis Retenciones) y las cruza contra lo que el
 // banco cobró. Todo es lectura: nunca se presenta ni se modifica nada en ARCA.
 //
-// Configuración (el admin desde Conciliar → ARCANUM, o el .env):
+// Configuración (el admin desde Conciliar → Ajustes → ARCANUM, o el .env):
 //   ARCANUM_URL       p. ej. https://arcanum.tu-estudio.com
 //   ARCANUM_API_KEY   una clave de ARCANUM con permiso de lectura (va en X-API-Key)
 //   ARCANUM_CUIT      CUIT representante (el del estudio, el que tiene la delegación en ARCA)
@@ -109,7 +109,7 @@ function crearArcanum(persistencia, env = process.env) {
     /** Retenciones y percepciones de un CUIT en un rango de fechas, tal como las devuelve ARCANUM. */
     async misRetenciones({ cuit, desde, hasta }) {
       const cfg = actual();
-      if (!cfg?.url || !cfg.apiKey) throw err(409, "ARCANUM no está configurado: el admin lo configura en Conciliar → ARCANUM.");
+      if (!cfg?.url || !cfg.apiKey) throw err(409, "ARCANUM no está configurado: el admin lo configura en Conciliar → Ajustes → ARCANUM.");
       const c = soloDigitos(cuit);
       if (!cuitValido(c)) throw err(400, "El cliente no tiene un CUIT válido: cargalo en los datos del cliente.");
       if (!FECHA_RE.test(desde || "") || !FECHA_RE.test(hasta || "")) throw err(400, "Fechas inválidas.");
