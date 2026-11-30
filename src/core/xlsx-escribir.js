@@ -15,7 +15,7 @@ function zip(archivos) {
   const partes = [], central = [];
   let offset = 0;
   for (const [nombre, texto] of archivos) {
-    const datos = te.encode(texto), n = te.encode(nombre), crc = crc32(datos);
+    const datos = typeof texto === "string" ? te.encode(texto) : texto, n = te.encode(nombre), crc = crc32(datos);
     const lh = new DataView(new ArrayBuffer(30));
     lh.setUint32(0, 0x04034b50, true); lh.setUint16(4, 20, true); lh.setUint16(6, 0x0800, true);
     lh.setUint32(14, crc, true); lh.setUint32(18, datos.length, true); lh.setUint32(22, datos.length, true); lh.setUint16(26, n.length, true);
@@ -34,6 +34,9 @@ function zip(archivos) {
   let p = 0; for (const x of todo) { out.set(x, p); p += x.length; }
   return out;
 }
+
+/** Varios archivos en un .zip (sin comprimir): [{ nombre, bytes }]. */
+export function zipArchivos(archivos) { return zip(archivos.map((a) => [a.nombre, a.bytes])); }
 
 /**
  * Celdas: string → texto; number → número; { fecha: "AAAA-MM-DD" } → fecha de Excel;

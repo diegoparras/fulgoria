@@ -277,12 +277,23 @@ planillas.
 En el plan de cuentas (modo Deportivo) cada cuenta se puede escribir como **"código nombre"**
 (`1.1.2.01 Banco Río`): cada formato toma el código o el nombre según lo que use el sistema.
 
-Limitaciones: todavía no se aprenden formatos en XML ni los que van en dos archivos (cabeceras y
-movimientos por separado).
+### XML y dos archivos
+
+- **XML** (`src/core/formato-xml.js`): del ejemplo se deduce qué elemento es el asiento y cuál la
+  línea (el que se repite con un importe), y qué campos lleva cada uno (atributos o elementos hoja,
+  también anidados como `<Importe><Debe>`). Se reconocen igual que las columnas de una planilla y se
+  genera el mismo XML: declaración y codificación, raíz, sangría y elementos autocerrados. Lo que
+  está fuera de los asientos (por ejemplo, `<Empresa>001</Empresa>`) queda fijo y se muestra antes
+  de guardar; una fecha suelta fuera de los asientos pasa a ser la del día. Sin DTD ni entidades
+  externas: un `DOCTYPE` se rechaza.
+- **Dos archivos** (cabeceras y movimientos): se eligen los dos juntos. Fulgoria reconoce cuál es la
+  cabecera y por qué columna se unen (el número de asiento), aprende cada uno con su forma (separador,
+  ancho fijo, Excel, codificación) y genera los dos con los mismos nombres, juntos en un `.zip`.
+- **Número de renglón**: una columna 1, 2, 3… que vuelve a 1 en cada asiento se reconoce y se
+  genera sola.
 
 ## Pendiente
 
 - IA también en el Extractor (hoy se ofrece en Conciliar).
 - Traducciones de la pantalla de conciliación (hoy solo en español).
-- Aprender formatos de asientos en XML o en dos archivos (cabeceras + movimientos).
 - Mis Retenciones en ARCANUM (la receta y el endpoint del lado de ARCANUM).

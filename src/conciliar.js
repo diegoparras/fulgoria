@@ -10,7 +10,7 @@ import { loadPdf, renderToCanvas } from "./pdf.js";
 import { extract, balanceCheck, autoDetect, matchScore, docYear, extractAnchors } from "./extract.js";
 import { buildTemplate } from "./template.js";
 import { esqueletoDePdf, elegirPropuesta } from "./ia.js";
-import { leerEjemplo, aprenderFormato, describirFormato, generarArchivo, filasAsientos, ROLES_ASIENTO } from "./core/formato-asientos.js";
+import { leerEjemplos, aprenderFormato, describirFormato, generarArchivo, filasAsientos, ROLES_ASIENTO } from "./core/formato-asientos.js";
 import {
   fromExtract, resolveConfig, DEFAULTS, reconcile, arrastreSiguiente, pairKey, TIPOS_REGLA, reglaDesdeTexto, textoSugerido, leyendaAnonima, classify,
   papelSaldoASaldo, papelToMarkdown, papelToCsv, asientosToCsv, papelToPdf, papelToHojas, escribirXlsx, fmtCents, fmtISO as fmtISOcrudo,
@@ -1210,15 +1210,16 @@ function guardarFormatoAsientos(fmt, compartir = true) {
 const AJUSTES_MUESTRA = [{ id: "A1", fecha: new Date().toISOString().slice(0, 10), concepto: "Comisión de mantenimiento", origen: ["B1"], lineas: [{ cuenta: "5.2.02 Gastos bancarios", debe: 450000, haber: 0 }, { cuenta: "1.1.2.01 Banco cuenta corriente", debe: 0, haber: 450000 }] }];
 
 function agregarFormatoAsientos() {
-  abrirModal("Formato de mi sistema contable", `<p>Exportá desde tu sistema contable —o armá— un <b>archivo de importación de asientos</b> que el sistema acepte, con uno o dos asientos, y subilo acá. Puede ser Excel, CSV o TXT (con separadores o de ancho fijo).</p>
+  abrirModal("Formato de mi sistema contable", `<p>Exportá desde tu sistema contable —o armá— un <b>archivo de importación de asientos</b> que el sistema acepte, con uno o dos asientos, y subilo acá. Puede ser Excel, CSV, TXT (con separadores o de ancho fijo) o XML.</p>
+    <p class="muted" style="font-size:12.5px">Si tu sistema importa los asientos en <b>dos archivos</b> (cabeceras y movimientos), elegí los dos juntos.</p>
     <p class="muted" style="font-size:12.5px">Fulgoria aprende la forma: columnas, orden, fechas, importes y numeración. De los datos del ejemplo no se guarda nada, salvo los valores que se repiten en todas las filas (como una sucursal o un circuito).</p>
-    <div class="modal-acciones"><label class="btn primary">Elegir el archivo de ejemplo<input type="file" id="ejemploAsientos" accept=".xlsx,.csv,.txt,.prn,.dat,.imp,.asc,.tsv" hidden /></label></div>`);
+    <div class="modal-acciones"><label class="btn primary">Elegir el archivo de ejemplo<input type="file" id="ejemploAsientos" multiple accept=".xlsx,.csv,.txt,.prn,.dat,.imp,.asc,.tsv,.xml" hidden /></label></div>`);
   $("ejemploAsientos").addEventListener("change", async (e) => {
-    const f = e.target.files[0];
-    if (!f) return;
+    const fs = [...e.target.files];
+    if (!fs.length) return;
     try {
-      const ej = await leerEjemplo(f.name, new Uint8Array(await f.arrayBuffer()));
-      editarFormatoAsientos(aprenderFormato(ej, { nombre: f.name.replace(/\.[^.]+$/, "") }), ej);
+      const ej = await leerEjemplos(await Promise.all(fs.map(async (f) => ({ nombre: f.name, bytes: new Uint8Array(await f.arrayBuffer()) }))));
+      editarFormatoAsientos(aprenderFormato(ej, { nombre: fs.length > 1 ? "Mi sistema" : fs[0].name.replace(/\.[^.]+$/, "") }), ej);
     } catch (err) { toast("No pude leer el ejemplo: " + err.message, 6000); }
   });
 }
@@ -1227,7 +1228,8 @@ function editarFormatoAsientos(fmt, ej) {
   const ajustes = state.rec?.ajustes?.length ? state.rec.ajustes : AJUSTES_MUESTRA;
   const muestraDe = (i) => { for (const r of ej.rows.slice(fmt.titulos ? 1 : 0)) if (String(r[i] ?? "").trim()) return String(r[i]).trim(); return ""; };
   const opciones = (sel) => Object.entries(ROLES_ASIENTO).map(([k, t]) => `<option value="${k}"${k === sel ? " selected" : ""}>${esc(t)}</option>`).join("");
-  const filasCol = fmt.columnas.map((c, i) => `<tr><td>${esc(c.titulo || `Columna ${i + 1}`)}</td><td class="muted">${esc(muestraDe(i).slice(0, 30))}</td>
+  const parteDe = (i) => (fmt.archivo.tipo === "dos" ? `${i < fmt.archivo.corte ? "Cabecera" : "Movimientos"} · ` : fmt.archivo.tipo === "xml" ? `${fmt.columnas[i].en === "cabecera" ? "Asiento" : "Línea"} · ` : "");
+  const filasCol = fmt.columnas.map((c, i) => `<tr><td>${esc(parteDe(i) + (c.titulo || `Columna ${i + 1}`))}</td><td class="muted">${esc(muestraDe(i).slice(0, 30))}</td>
     <td><select data-rol="${i}">${opciones(c.rol)}</select> <input data-fijo="${i}" value="${esc(c.valor ?? "")}" placeholder="valor" style="width:90px${c.rol === "fijo" ? "" : ";display:none"}" /></td></tr>`).join("");
   abrirModal("Formato de mi sistema contable", `
     <label class="c-map-f wide">Nombre del sistema<input id="fmtNombre" value="${esc(fmt.nombre)}" placeholder="p. ej. el sistema del estudio" /></label>
@@ -1260,16 +1262,20 @@ function editarFormatoAsientos(fmt, ej) {
     fmt.asiento.reinicio = $("fmtReinicio").value;
     fmt.asiento.desde = Math.max(1, Number($("fmtDesde").value) || 1);
   };
-  const vista = () => {
+  const vista = (e) => {
+    // modalBody se reusa entre modales: si este ya se cerró, el escuchador se va.
+    if (!$("fmtNombre")) { $("modalBody").removeEventListener("input", vista); $("modalBody").removeEventListener("change", vista); return; }
     leer();
     try {
       const { filas } = filasAsientos(fmt, ajustes);
       const out = generarArchivo(fmt, ajustes);
       $("fmtAviso").hidden = !out.faltanCodigos.length;
       $("fmtAviso").textContent = out.faltanCodigos.length ? `Este sistema usa códigos de cuenta y estas no tienen: ${out.faltanCodigos.join(", ")}. En el modo Deportivo → Plan de cuentas escribilas como "código nombre" (p. ej. "1.1.2.01 Banco Río").` : "";
+      const decodificar = (a, bytes) => new TextDecoder(a.codificacion === "utf-8" ? "utf-8" : "windows-1252").decode(bytes);
       $("fmtVista").textContent = out.ext === "xlsx"
         ? filas.slice(0, 10).map((r) => r.map((v) => (v == null ? "" : typeof v === "object" ? v.fecha.split("-").reverse().join("/") : String(v))).join(" │ ")).join("\n")
-        : new TextDecoder(fmt.archivo.codificacion === "utf-8" ? "utf-8" : "windows-1252").decode(out.bytes).split(/\r?\n/).slice(0, 10).join("\n").replace(/\t/g, " → ");
+        : out.archivos ? out.archivos.map((x, k) => `— ${x.nombre} —\n` + (fmt.archivo.partes[k].tipo === "xlsx" ? "(Excel)" : decodificar(fmt.archivo.partes[k], x.bytes).split(/\r?\n/).slice(0, 6).join("\n").replace(/\t/g, " → "))).join("\n\n")
+        : decodificar(fmt.archivo, out.bytes).split(/\r?\n/).slice(0, out.ext === "xml" ? 24 : 10).join("\n").replace(/\t/g, " → ");
     } catch (e) { $("fmtVista").textContent = "No pude armar la vista previa: " + e.message; }
   };
   $("modalBody").addEventListener("input", vista);
