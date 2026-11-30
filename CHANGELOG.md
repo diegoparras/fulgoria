@@ -5,6 +5,21 @@ Formato basado en [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/) y
 [Versionado Semantico](https://semver.org/lang/es/). Cada deploy sube la version y agrega su
 seccion aca: sin ella el CI no publica la imagen.
 
+## [1.7.1] - 2026-11-30
+
+### Corregido
+- **Mis Retenciones con ARCANUM 2.6**: ARCANUM ahora trae los datos de la API de ARCA, que manda el
+  impuesto solo con su codigo. La percepcion de IVA (767, "SICORE - Retenciones y percepciones") se
+  reconoce como IVA y Ganancias por su codigo; antes quedaba como "otro" y no se cruzaba con el banco.
+- **Anulaciones**: una retencion anulada (importe negativo) resta. Antes se tomaba en positivo y
+  sumaba.
+- **Lo que Mis Retenciones no informa no se pide reclamar**: Ingresos Brutos (es provincial: se
+  controla con SIRCREB) y la ley 25.413 ya no aparecen como "cobradas y no informadas" cuando solo
+  hay registros de ARCA. Quedan como "sin registro para controlar", con el motivo.
+- **Retenciones de otros agentes**: lo que retuvo un cliente al pagar o percibio un proveedor no
+  pasa por el banco. Ya no aparece como "informado y sin debito en el extracto": va aparte, como
+  informacion, y no entra en la diferencia.
+
 ## [1.7.0] - 2026-11-30
 
 ### Nuevo
