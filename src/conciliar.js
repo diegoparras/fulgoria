@@ -47,6 +47,7 @@ const state = {
   extracto: null,   // { name, pdf, columns, ext, check, seg, banco, error }
   mayor: null,      // { name, led, error }
   liquidaciones: [], // planillas de liquidaciones de tarjetas: { name, rows, data, error, archivo, docId }
+  otrasCuentas: [],  // modo estudio: pendientes del banco de las otras cuentas del cliente en el mes
   arrastre: [],     // pendientes del mes anterior (cargados desde JSON)
   decisiones: { manuales: [], rechazados: [], confirmados: [] },
   modo: lsGet(LS_MODO) || "auto",
@@ -230,6 +231,11 @@ function cargarExtractoPlanilla(name, p, tipo, { archivo = null, dudoso = false 
 }
 // ---------------------------------------------------------------- reglas del estudio ("enseñar")
 function reglasClasificacion() { return safeJson(lsGet(LS_REGLAS)) || []; }
+/** Reglas del estudio que clasificaron algún movimiento de este mes (texto, tipo y cuenta). */
+function reglasAplicadas(rec) {
+  const usadas = new Set(Object.values(rec.clasificacion).map((c) => c.regla).filter((r) => r && r.startsWith("estudio:")));
+  return reglasClasificacion().filter((r) => usadas.has(`estudio:${r.texto}`)).map((r) => `${r.texto}|${r.signo || 0}|${r.tipo}|${r.cuenta || ""}`).sort();
+}
 function guardarRegla(r, compartir = true) {
   const todas = reglasClasificacion().filter((x) => x.texto !== r.texto || (x.signo || 0) !== (r.signo || 0));
   todas.unshift(r);
@@ -497,6 +503,8 @@ function run() {
     lectura: { banco: !!x.check.globalOk, libros: m.led.control.ok !== false },
     liquidaciones: liquidacionesCargadas(),
     reglas: reglasClasificacion().map(reglaDesdeTexto).filter(Boolean),
+    otrasCuentas: est.activo ? state.otrasCuentas : [],
+    cuentaPropia: est.activo && est.cuenta ? (cfg().cuentas.banco !== DEFAULTS.cuentas.banco ? cfg().cuentas.banco : est.cuenta.nombre) : null,
   });
   renderResult();
   renderFlujo();
@@ -614,6 +622,7 @@ const NOTAS = {
   egresos_a_revisar: "Están registrados como salida y el banco no los debitó. Si son cheques viejos, conviene confirmar si siguen en circulación.",
   lectura_no_verificada: "Los movimientos leídos no explican los saldos del documento: puede faltar una fila, una columna estar mal marcada o una página no haberse leído. Mientras tanto, nada se confirma solo. Abrí el extracto en el Extractor, ajustá las columnas y guardá la plantilla del banco.",
   emparejamientos_a_confirmar: "Son propuestas razonables pero no seguras. Confirmalas o marcá \"No es esto\" para que busque otra opción.",
+  transferencias_propias: "Plata que pasó entre dos cuentas del mismo cliente (otra cuenta bancaria o Mercado Pago), por el mismo importe y en fechas cercanas. No hay que pedirle nada al cliente: el asiento se propone una sola vez, en la cuenta que recibe la plata.",
   liquidaciones_tarjeta: "El banco acreditó el neto de liquidaciones de tarjetas. La liquidación explica la diferencia con las ventas (arancel, IVA, costo financiero, retenciones) y cada asiento ya la abre en sus cuentas: descargalos para importarlos en tu sistema.",
   ajustes_bancarios: "El banco los debitó o acreditó y todavía no están en libros. Ya están clasificados y con su asiento propuesto: descargalos para importarlos en tu sistema.",
   pendientes_normales: "Partidas registradas cerca del cierre que el banco todavía no procesó. Es normal: se arrastran al mes siguiente.",
@@ -631,7 +640,7 @@ function renderBandeja(rec) {
       body = ms.map((m) => pairHtml(m)).join("");
       if (t.certeza === "amarillo" && ms.length > 1) acts = `<button class="btn sm" data-confall="1">Confirmar todos</button>`;
     } else if (t.ids.length) {
-      const ajuste = t.clave === "ajustes_bancarios" || t.clave === "liquidaciones_tarjeta";
+      const ajuste = t.clave === "ajustes_bancarios" || t.clave === "liquidaciones_tarjeta" || t.clave === "transferencias_propias";
       const ensenable = !soloLectura() && ["ajustes_bancarios", "creditos_no_identificados", "debitos_no_identificados"].includes(t.clave);
       body = t.ids.map((id) => {
         const a = ajuste ? rec.ajustes.find((x) => x.origen.includes(id)) : null;
@@ -920,7 +929,7 @@ function exportar(kind) {
   if (kind === "json") return download(base + ".json", JSON.stringify({ ...rec, decisiones: state.decisiones, mandos: state.mandos }, null, 2), "application/json");
   if (kind === "arrastre") {
     // Los ajustes bancarios se dan por asentados (se descargaron como asientos): no pasan.
-    const aceptados = rec.pendientes.filter((x) => x.tipo === "ajuste_bancario" || x.tipo === "liquidacion_tarjeta").map((x) => x.id);
+    const aceptados = rec.pendientes.filter((x) => ["ajuste_bancario", "liquidacion_tarjeta", "transferencia_propia"].includes(x.tipo)).map((x) => x.id);
     const pendientes = arrastreSiguiente(rec, aceptados);
     return download(base + "-pendientes.json", JSON.stringify({ fulgoria_pendientes: 1, periodo: rec.periodo.hasta.slice(0, 7), pendientes }, null, 2), "application/json");
   }
@@ -1183,6 +1192,7 @@ async function abrirPeriodo() {
   state.mandos = structuredClone(est.cuenta.mandos || {});
   // Arrastre automático: lo que quedó pendiente el mes anterior.
   state.arrastre = (r.body.anterior?.pendientes || []).map((m) => ({ ...m }));
+  state.otrasCuentas = r.body.otrasCuentas || [];
   try {
     const esPlanilla = (n) => /\.(xlsx|csv|txt)$/i.test(n);
     if (per?.extractoDoc) {
@@ -1226,11 +1236,14 @@ async function estudioSubir(tipo, file) {
 function cuerpoGuardado() {
   const rec = state.rec;
   if (!rec || !est.abierto || !est.docs.extracto || !est.docs.mayor) return null;
-  const aceptados = rec.pendientes.filter((p) => p.tipo === "ajuste_bancario" || p.tipo === "liquidacion_tarjeta").map((p) => p.id);
+  const aceptados = rec.pendientes.filter((p) => ["ajuste_bancario", "liquidacion_tarjeta"].includes(p.tipo)).map((p) => p.id);
   // Ids de los pendientes con el mes de origen, para que no choquen al arrastrarse varios meses.
   const pendientes = arrastreSiguiente(rec, aceptados).map((m) => ({ ...m, id: String(m.id).includes(":") ? m.id : `${est.abierto.periodo}:${m.id}` }));
   return {
-    extractoDoc: est.docs.extracto, mayorDoc: est.docs.mayor, liquidacionesDocs: est.docs.liquidaciones || [], segmento: state.extracto?.seg || 0, decisiones: state.decisiones,
+    extractoDoc: est.docs.extracto, mayorDoc: est.docs.mayor, liquidacionesDocs: est.docs.liquidaciones || [], segmento: state.extracto?.seg || 0,
+    // Las reglas del estudio que tocaron este mes van con las decisiones: si cambian (una regla nueva o
+    // editada), el servidor devuelve a borrador un mes ya preparado o revisado, para revisarlo de nuevo.
+    decisiones: { ...state.decisiones, reglas: reglasAplicadas(rec) },
     resumen: {
       estado: rec.resumen.estado, diferenciaNoExplicada: rec.diferenciaNoExplicada, atencion: rec.bandeja.filter((t) => t.certeza !== "verde").length,
       saldos: rec.saldos, movimientosBanco: rec.resumen.movimientosBanco, emparejadosVerde: rec.resumen.emparejadosVerde, pendientes: rec.resumen.pendientes,
