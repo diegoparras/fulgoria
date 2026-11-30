@@ -36,6 +36,7 @@
       <button class="btn sm" id="verTablero">Tablero</button>
       <button class="btn sm ghost" id="verUsuarios" hidden>Usuarios</button>
       <button class="btn sm ghost" id="verIA" hidden title="Proveedor y modelo de IA para leer bancos nuevos">IA</button>
+      <button class="btn sm ghost" id="verArcanum" hidden title="Conexión con ARCANUM para traer Mis Retenciones de ARCA">ARCANUM</button>
       <span class="c-guardado"><span id="guardado"></span><span id="sesion" class="c-sesion"></span></span>
     </section>
 
@@ -46,7 +47,7 @@
           <svg class="ico" width="26" height="26" viewBox="0 0 24 24"><path d="M7 7h12l-4-4M17 17H5l4 4"/></svg>
         </div>
         <h2>Conciliá en un paso</h2>
-        <p>Soltá acá el <b>extracto</b> (PDF, imagen, Excel o CSV del banco, o el reporte de Mercado Pago) y el <b>mayor de la cuenta Banco</b> (Excel o CSV), juntos o de a uno. Si hay ventas con tarjeta, sumá las <b>liquidaciones</b> de la procesadora.
+        <p>Soltá acá el <b>extracto</b> (PDF, imagen, Excel o CSV del banco, o el reporte de Mercado Pago) y el <b>mayor de la cuenta Banco</b> (Excel o CSV), juntos o de a uno. Si hay ventas con tarjeta, sumá las <b>liquidaciones</b> de la procesadora. Para controlar las retenciones y percepciones, sumá <b>Mis Retenciones</b> de ARCA o el reporte de <b>SIRCREB</b>.
           Fulgoria los lee, verifica los saldos, empareja y te muestra solo lo que necesita tu decisión. <span id="dondeQueda">Nada sale de tu computadora.</span></p>
         <div class="c-drop-btns dz-btns">
           <label class="btn primary">
@@ -67,6 +68,7 @@
         <div id="flujo" class="c-flujo" hidden></div>
         <div id="estado" class="c-estado"></div>
         <div id="bandeja" class="c-bandeja"></div>
+        <div id="fiscal" class="c-bandeja"></div>
         <div id="mesa" class="c-mesa" hidden></div>
         <details id="papelBox" class="c-papel">
           <summary>Papel de trabajo</summary>

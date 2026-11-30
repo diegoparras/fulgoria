@@ -119,6 +119,7 @@ if (PERSISTENCIA) {
 //     La configura un admin desde Conciliar → IA (queda en la base, con la clave cifrada) o, si no,
 //     el .env (IA_PROVEEDOR…). Ver server/ia.js. ---
 const { crearIA, normalizarAjuste } = require("./server/ia.js");
+const { crearArcanum } = require("./server/arcanum.js");
 const IA_ENV = {
   proveedor: process.env.IA_PROVEEDOR, modelo: process.env.IA_MODELO,
   apiKey: process.env.IA_API_KEY || (String(process.env.IA_PROVEEDOR || "").toLowerCase() === "anthropic" ? process.env.ANTHROPIC_API_KEY : ""),
@@ -400,7 +401,7 @@ app.get("/api/novedades", (req, res) => {
 if (persistencia) {
   const { crearApi } = require("./server/api.js");
   const modoUsuarios = !AUTH_ENABLED ? "sin_login" : AUTH_MODE === "federado" ? "lockatus" : "local";
-  app.use("/api/v1", crearApi(persistencia, { maxDocMB: Number(process.env.DOC_MAX_MB || 25), usuario: identidad, modoUsuarios, ia: gestorIA }));
+  app.use("/api/v1", crearApi(persistencia, { maxDocMB: Number(process.env.DOC_MAX_MB || 25), usuario: identidad, modoUsuarios, ia: gestorIA, arcanum: crearArcanum(persistencia) }));
   console.log(`[fulgoria] persistencia ON · base ${path.join(DATA_DIR, "fulgoria.sqlite")} · documentos en ${persistencia.almacenamiento}${persistencia.cifrado ? " (cifrados)" : ""}`);
 } else {
   app.get("/api/v1/estado", (req, res) => res.json({ persistencia: false }));
