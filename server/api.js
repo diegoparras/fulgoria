@@ -28,7 +28,7 @@ const txt = (v, max = 200) => (v == null ? null : String(v).trim().slice(0, max)
  * @param p persistencia
  * @param {{ maxDocMB?: number, usuario?: (req) => ({u: string, rol: string}|null), modoUsuarios?: "local"|"lockatus"|"sin_login" }} o
  */
-function crearApi(p, { maxDocMB = 25, usuario = () => ({ u: "local", rol: "admin" }), modoUsuarios = "sin_login", ia = null, arcanum = null } = {}) {
+function crearApi(p, { maxDocMB = 25, usuario = () => ({ u: "local", rol: "admin" }), modoUsuarios = "sin_login", ia = null, arcanum = null, avisos = null } = {}) {
   const r = express.Router();
   const quien = (req) => usuario(req) || { u: "?", rol: "lector" };
   const u = (req) => quien(req).u;
@@ -96,6 +96,13 @@ function crearApi(p, { maxDocMB = 25, usuario = () => ({ u: "local", rol: "admin
     if (b.pendientes != null && !Array.isArray(b.pendientes)) return mal(res, 400, "Pendientes inválidos.");
     const out = p.guardarPeriodo(u(req), req.params.id, req.params.periodo, b);
     if (out.error) return mal(res, out.error, out.msg, out.actual ? { actual: out.actual } : {});
+    if (avisos) {
+      if (["preparar", "revisar", "cerrar", "reabrir"].includes(b.accion)) {
+        const cu = p.cuenta(req.params.id), cl = cu && p.cliente(cu.clienteId);
+        avisos.enviar("mes.estado", { accion: b.accion, estado: out.periodo.estado, usuario: u(req), cliente: cl?.nombre || "", cuenta: cu?.nombre || "", cuentaId: req.params.id, periodo: req.params.periodo, diferencia: out.periodo.resumen?.diferenciaNoExplicada ?? null });
+      }
+      avisos.revisarPronto();
+    }
     res.json(out.periodo);
   });
 
@@ -147,6 +154,7 @@ function crearApi(p, { maxDocMB = 25, usuario = () => ({ u: "local", rol: "admin
   });
 
   // ---------------- tablero, plantillas, auditoría
+  r.get("/alertas", (req, res) => res.json({ alertas: p.alertas({ diasPendiente: Math.min(Math.max(Number(req.query.dias) || 90, 15), 365) }), webhook: !!avisos?.activo }));
   r.get("/cartera", (req, res) => {
     const hasta = PERIODO_RE.test(String(req.query.hasta || "")) ? req.query.hasta : undefined;
     res.json(p.cartera({ hasta, n: Math.min(Math.max(Number(req.query.meses) || 6, 1), 24) }));

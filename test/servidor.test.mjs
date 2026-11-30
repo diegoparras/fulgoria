@@ -427,3 +427,28 @@ test("ARCANUM: el admin lo configura (clave cifrada que no vuelve) y trae Mis Re
     await api("DELETE", "/arcanum/config");
   } finally { falso.closeAllConnections(); falso.close(); }
 });
+
+test("alertas de la cartera: diferencia, por revisar, sin cerrar, fiscal, pendientes viejos y respuesta del cliente", async () => {
+  const cl = (await api("POST", "/clientes", { nombre: "Alertas SA" })).body;
+  const cu = (await api("POST", `/clientes/${cl.id}/cuentas`, { nombre: "Cuenta alertas" })).body;
+  const mio = async () => (await api("GET", "/alertas")).body.alertas.filter((a) => a.cuentaId === cu.id);
+  assert.deepEqual(await mio(), []);
+  const v1 = await api("PUT", `/cuentas/${cu.id}/periodos/2026-01`, {
+    resumen: { estado: "rojo", diferenciaNoExplicada: 12345, fiscal: { soloBanco: 2, soloBancoCents: 2000 } },
+    pendientes: [{ id: "2026-01:B1", fecha: "2025-09-01", cents: -5000, descripcion: "CHEQUE 123" }],
+  });
+  const a = await mio();
+  const tipos = a.map((x) => x.tipo).sort();
+  assert.deepEqual(tipos, ["diferencia", "fiscal", "pendientes_viejos", "sin_cerrar"]);
+  assert.equal(a[0].nivel, "rojo"); // lo rojo primero
+  assert.equal(a.find((x) => x.tipo === "diferencia").cents, 12345);
+  assert.equal(a.find((x) => x.tipo === "diferencia").cliente, "Alertas SA");
+  // El cliente responde un pedido: aparece hasta que alguien vuelve a trabajar el mes.
+  const pd = (await api("POST", `/cuentas/${cu.id}/periodos/2026-01/pedidos`, { items: [{ clave: "k1", fecha: "2026-01-10", cents: -5000, descripcion: "CHEQUE 123" }] })).body;
+  const rr = await fetch(BASE.replace("/api/v1", "") + `/api/publico/pedidos/${pd.url.split("/").pop()}`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ respuestas: { k1: "Pago a proveedor" } }) });
+  assert.equal(rr.status, 200, JSON.stringify(pd));
+  assert.ok((await mio()).some((x) => x.tipo === "respuesta_cliente"));
+  const v2 = await api("PUT", `/cuentas/${cu.id}/periodos/2026-01`, { version: v1.body.version, resumen: { estado: "verde", diferenciaNoExplicada: 0 }, pendientes: [] });
+  assert.equal(v2.status, 200);
+  assert.deepEqual((await mio()).map((x) => x.tipo), ["sin_cerrar"]);
+});
