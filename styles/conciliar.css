@@ -252,3 +252,8 @@ body.solo-lectura .c-drop-card { display: none; }
   .c-alerta { padding: 10px 12px; }
   .c-flujo { flex-wrap: wrap; }
 }
+.c-ia-regla { display: grid; gap: 6px; padding: 10px 12px; border: 1px dashed var(--line); border-radius: 10px; }
+.c-ia-regla small { font-size: 11.5px; }
+.c-diag { grid-column: 1 / -1; font-size: 12.5px; }
+.c-diag-pre { max-height: 46vh; overflow: auto; background: var(--panel-2); border: 1px solid var(--line-soft); border-radius: 8px; padding: 10px 12px; font-size: 11.5px; line-height: 1.45; white-space: pre; }
+.c-check { display: flex; gap: 8px; align-items: flex-start; font-size: 13px; margin: 8px 0; }

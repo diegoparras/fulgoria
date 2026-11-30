@@ -6,7 +6,7 @@ export { normText, tokens, similarity } from "./text.js";
 export { extractEntities, sharedEntities } from "./entities.js";
 export { makeMov, fromExtract } from "./model.js";
 export { DEFAULTS, resolveConfig } from "./config.js";
-export { RULES, GRUPOS_AJUSTABLES, classify, classifyAll, TIPOS_REGLA, reglaDesdeTexto, textoSugerido } from "./classify.js";
+export { RULES, GRUPOS_AJUSTABLES, classify, classifyAll, TIPOS_REGLA, reglaDesdeTexto, textoSugerido, leyendaAnonima } from "./classify.js";
 export { parseCsv, detectSeparator } from "./csv.js";
 export { detectLedgerColumns, parseLedgerCsv, parseLedgerRows, ROLES_MAYOR, adivinarFilaEncabezado, crearPlantillaMayor, ubicarPlantillaMayor, reconocerPlantillaMayor, parseLedgerConPlantilla } from "./ledger.js";
 export { matchAll, subsetSums, pairKey, conflictoIdentidad } from "./match.js";
@@ -19,3 +19,4 @@ export { leerLiquidaciones, detectarColumnasLiquidacion, crearPlantillaLiquidaci
 export { papelToPdf, papelToHojas } from "./papel-pdf.js";
 export { crearPdf, anchoTexto, renglones } from "./pdf.js";
 export { leerRegistrosFiscales, detectarColumnasFiscal, conciliarFiscal, impuestoDe, IMPUESTOS, ROLES_FISCAL, crearPlantillaFiscal, reconocerPlantillaFiscal, registrosDeArcanum } from "./fiscal.js";
+export { diagnostico, formaDeFilas, errorAnonimo } from "./diagnostico.js";

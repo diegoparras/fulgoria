@@ -12,10 +12,10 @@ import { buildTemplate } from "./template.js";
 import { esqueletoDePdf, elegirPropuesta } from "./ia.js";
 import { leerEjemplo, aprenderFormato, describirFormato, generarArchivo, filasAsientos, ROLES_ASIENTO } from "./core/formato-asientos.js";
 import {
-  fromExtract, resolveConfig, DEFAULTS, reconcile, arrastreSiguiente, pairKey, TIPOS_REGLA, reglaDesdeTexto, textoSugerido, classify,
+  fromExtract, resolveConfig, DEFAULTS, reconcile, arrastreSiguiente, pairKey, TIPOS_REGLA, reglaDesdeTexto, textoSugerido, leyendaAnonima, classify,
   papelSaldoASaldo, papelToMarkdown, papelToCsv, asientosToCsv, papelToPdf, papelToHojas, escribirXlsx, fmtCents, fmtISO as fmtISOcrudo,
   parseCsv, parseLedgerRows, detectLedgerColumns, leerXlsx, clasificarPlanilla, leerExtractoPlanilla, leerMercadoPago,
-  leerRegistrosFiscales, conciliarFiscal, crearPlantillaFiscal, reconocerPlantillaFiscal, registrosDeArcanum, ROLES_FISCAL, IMPUESTOS,
+  diagnostico, leerRegistrosFiscales, conciliarFiscal, crearPlantillaFiscal, reconocerPlantillaFiscal, registrosDeArcanum, ROLES_FISCAL, IMPUESTOS,
   leerLiquidaciones, crearPlantillaLiquidacion, reconocerPlantillaLiquidacion, ROLES_LIQUIDACION, DESCUENTOS, adivinarFilaEncabezado, crearPlantillaMayor, reconocerPlantillaMayor, ROLES_MAYOR,
 } from "./core/index.js";
 
@@ -266,6 +266,12 @@ function ensenarRegla(id) {
       <label>En<select name="signo"><option value="${Math.sign(m.cents)}" selected>${m.cents < 0 ? "débitos (sale plata)" : "créditos (entra plata)"}</option><option value="0">débitos y créditos</option></select></label>
       <label>Es<select name="tipo">${Object.entries(TIPOS_REGLA).map(([k, v]) => `<option value="${k}"${k === "comision" ? " selected" : ""}>${esc(v.texto)}</option>`).join("")}</select></label>
       <label id="reglaCuentaL" hidden>Cuenta<input name="cuenta" list="reglaCuentas" maxlength="120" placeholder="p. ej. 5.2.10 Seguros" /><datalist id="reglaCuentas">${cuentas.map((c) => `<option value="${esc(c)}"></option>`).join("")}</datalist></label>
+      ${iaEstado.disponible && !soloLectura() ? `<div class="c-ia-regla">
+        <label>¿No sabés qué es? Preguntale a la ${iaEstado.proveedor === "local" ? "IA local (no sale del estudio)" : "IA"}. Se manda solo este texto:<input name="iaTexto" value="${esc(leyendaAnonima(m.descripcion))}" maxlength="100" /></label>
+        <small class="muted">Sin importe, fecha, CUIT, CBU ni ningún número: cada número va como #. Si quedó un nombre, borralo antes de preguntar.</small>
+        <div><button type="button" class="btn sm" id="reglaIA">Sugerir con IA</button></div>
+        <div id="reglaIARes" class="c-nota" hidden></div>
+      </div>` : ""}
       <div id="reglaVista" class="c-nota"></div>
       <div class="modal-acciones"><button type="button" class="btn ghost" id="verReglas">Ver reglas</button><button class="btn primary" type="submit">Guardar regla</button></div>
     </form>`);
@@ -282,6 +288,21 @@ function ensenarRegla(id) {
       : `<span class="bad">No toca ningún movimiento de este mes: revisá el texto.</span>`;
   };
   f.addEventListener("input", vista); f.addEventListener("change", vista); vista();
+  $("reglaIA")?.addEventListener("click", async () => {
+    const res = $("reglaIARes"), btn = $("reglaIA");
+    const leyenda = leyendaAnonima(f.iaTexto.value);
+    f.iaTexto.value = leyenda; // lo que se ve es exactamente lo que se manda
+    if (leyenda.replace(/[# ]/g, "").length < 3) { res.hidden = false; res.textContent = "Quedó vacío: escribí algunas palabras de la leyenda."; return; }
+    btn.disabled = true; res.hidden = false; res.classList.remove("bad"); res.textContent = "Consultando…";
+    try {
+      const r = await fetch("/api/ia/regla", { method: "POST", credentials: "same-origin", headers: { "content-type": "application/json" }, body: JSON.stringify({ leyenda, signo: Math.sign(m.cents) }) });
+      const j = await r.json();
+      if (!r.ok) throw new Error(j.mensaje || `error ${r.status}`);
+      f.tipo.value = j.tipo; f.texto.value = j.texto; vista();
+      res.innerHTML = `<b>${esc(TIPOS_REGLA[j.tipo]?.texto || j.tipo)}</b> · confianza ${esc(j.confianza)}. ${esc(j.explicacion)} <span class="muted">Revisalo antes de guardar: la regla queda para todo el estudio.</span>`;
+    } catch (e) { res.classList.add("bad"); res.textContent = "No se pudo consultar a la IA: " + e.message; }
+    finally { btn.disabled = false; }
+  });
   f.addEventListener("submit", (e) => {
     e.preventDefault();
     const r = leer();
@@ -370,6 +391,35 @@ function mapearLiquidacion(i) {
     });
   };
   enlazar();
+}
+
+// ---------------------------------------------------------------- diagnóstico anónimo
+// Para la prueba con clientes reales: la forma de lo que pasó, sin datos. Se ve entero antes de bajarlo.
+const erroresJs = [];
+window.addEventListener("error", (e) => { erroresJs.push(String(e.message || e.error || "error")); if (erroresJs.length > 20) erroresJs.shift(); });
+window.addEventListener("unhandledrejection", (e) => { erroresJs.push(String(e.reason?.message || e.reason || "promesa rechazada")); if (erroresJs.length > 20) erroresJs.shift(); });
+function armarDiagnostico(leyendas) {
+  const x = state.extracto;
+  let esqueleto = null;
+  try { if (x?.pdf?.pages) esqueleto = esqueletoDePdf(x.pdf.pages); } catch { /* sin esqueleto */ }
+  return diagnostico({
+    version: (document.querySelector('meta[name="fulgoria-version"]')?.content || "").trim(),
+    extracto: x, mayor: state.mayor, liquidaciones: state.liquidaciones, fiscales: state.fiscales,
+    rec: state.rec, fiscal: state.fiscal, esqueleto, leyendas, errores: erroresJs,
+  });
+}
+function abrirDiagnostico() {
+  const pinta = (leyendas) => JSON.stringify(armarDiagnostico(leyendas), null, 2);
+  abrirModal("Diagnóstico anónimo", `<p style="font-size:13px">Sirve para entender qué pasó sin ver los datos: qué se reconoció, qué columnas, cuántos movimientos, cómo se emparejaron y qué quedó sin clasificar. <b>No lleva importes, fechas, nombres de archivo, CUIT ni descripciones.</b> Abajo está entero, tal cual se descarga.</p>
+    <label class="c-check"><input type="checkbox" id="diagLeyendas" /> Incluir las leyendas del banco que Fulgoria no reconoció (sin números; pueden tener un nombre: revisalas)</label>
+    <pre class="c-diag-pre" id="diagPre"></pre>
+    <div class="modal-acciones"><button class="btn primary" id="diagBajar">Descargar</button></div>`, { ancho: true });
+  const act = () => { $("diagPre").textContent = pinta($("diagLeyendas").checked); };
+  $("diagLeyendas").addEventListener("change", act); act();
+  $("diagBajar").addEventListener("click", () => {
+    descargarBytes(`fulgoria-diagnostico-${new Date().toISOString().slice(0, 10)}.json`, new TextEncoder().encode($("diagPre").textContent), "application/json");
+    cerrarModal();
+  });
 }
 
 // ---------------------------------------------------------------- conciliación fiscal
@@ -736,7 +786,8 @@ function renderDocs() {
     return `<div class="c-doc">${dot("verde")}<div><div class="k">Retenciones y percepciones${f.arcanum ? " · ARCA vía ARCANUM" : ""}</div><div class="n">${esc(f.name)}</div>
       <div class="s">${plural(rs.length, "registro")} · ${fmtCents(rs.reduce((a, r) => a + r.cents, 0))}${imps ? ` · ${esc(imps)}` : ""}${f.plantilla ? ` · plantilla ${esc(f.plantilla)}` : ""}${acc}</div></div></div>`;
   }).join("");
-  $("docs").innerHTML = docX + docM + docL + docF + docA;
+  const diag = x || m ? `<div class="c-diag"><button class="lnk" data-diag="1">¿Algo no se leyó o no concilió bien? Descargá un diagnóstico anónimo</button></div>` : "";
+  $("docs").innerHTML = docX + docM + docL + docF + docA + diag;
   $("segSel")?.addEventListener("change", (e) => { elegirSegmento(+e.target.value); resetDecisiones(); run(); });
   $("quitarArrastre")?.addEventListener("click", () => { state.arrastre = []; run(); });
 }
@@ -948,6 +999,7 @@ document.addEventListener("click", (e) => {
   if (d.mapfis != null && !soloLectura()) return mapearFiscal(+d.mapfis);
   if (d.quitarfis != null && !soloLectura()) return quitarFiscal(+d.quitarfis);
   if (d.arcanum && !soloLectura()) return traerDeArcanum();
+  if (d.diag) return abrirDiagnostico();
   if (d.ia) return pedirColumnasIA();
   if (d.conf) { const m = state.rec.matches.find((x) => x.id === d.conf); state.decisiones.confirmados.push({ banco: m.banco, libros: m.libros }); return run(); }
   if (d.rech) {

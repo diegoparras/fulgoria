@@ -166,3 +166,29 @@ test("ajuste guardado con la forma vieja (un solo proveedor) se lee como local o
   assert.equal(normalizarAjuste({ modo: "ninguna" }).modo, "ninguna");
   assert.equal(normalizarAjuste(null), null);
 });
+
+test("enseñar con IA: solo viaja la leyenda sin números ni correos, y la respuesta se valida", async () => {
+  const { leyendaAnonima: deServidor, TIPOS_IA } = require("../server/ia.js");
+  const { leyendaAnonima, TIPOS_REGLA } = await import("../src/core/index.js");
+  // Navegador y servidor limpian igual.
+  for (const s of ["TRANSF. RECIBIDA CUIT 30-71234567-1 de juan@x.com CBU 0170099220000067891234", "Comisión Mant. Cta Cte Paq 04/2026", "DB AUT SEGURO 123456 PÓLIZA 99-1", "PERC IVA RG2408 $ 1.234,56"])
+    assert.equal(deServidor(s), leyendaAnonima(s));
+  assert.equal(leyendaAnonima("TRANSF. RECIBIDA CUIT 30-71234567-1 de juan@x.com"), "TRANSF RECIBIDA CUIT # DE");
+  // Los tipos que conoce la IA son tipos de regla reales.
+  for (const k of Object.keys(TIPOS_IA)) assert.ok(TIPOS_REGLA[k], k);
+  let respuesta = { tipo: "comision", texto: "COMISION MANT CTA CTE", explicacion: "Es el mantenimiento mensual de la cuenta.", confianza: "alta" };
+  const f = servidorFalso(() => [200, { choices: [{ message: { content: JSON.stringify(respuesta) } }] }]);
+  test.after(f.cerrar);
+  const ia = crearIA({ proveedor: "local", modelo: "m", url: f.url + "/v1" });
+  const r = await ia.sugerirRegla({ leyenda: "Comisión Mant. Cta Cte Paq 04/2026 CUIT 30712345671", signo: -1 }, "ana");
+  assert.deepEqual([r.tipo, r.texto, r.confianza], ["comision", "COMISION MANT CTA CTE", "alta"]);
+  assert.ok(!/\d/.test(f.pedidos[0].body.messages[1].content), "del movimiento no viaja ningún número");
+  assert.match(f.pedidos[0].body.messages[1].content, /COMISION MANT CTA CTE PAQ #/);
+  assert.equal(f.pedidos[0].body.response_format.json_schema.name, "regla");
+  // Un texto que no está en la leyenda se reemplaza por sus primeras palabras; un tipo inventado se rechaza.
+  respuesta = { tipo: "comision", texto: "OTRA COSA", explicacion: "x", confianza: "media" };
+  assert.equal((await ia.sugerirRegla({ leyenda: "COMISION MANT CTA CTE", signo: -1 })).texto, "COMISION MANT CTA CTE");
+  respuesta = { tipo: "inventado", texto: "X", explicacion: "x", confianza: "alta" };
+  await assert.rejects(ia.sugerirRegla({ leyenda: "COMISION MANT", signo: -1 }), /no es una regla/);
+  await assert.rejects(ia.sugerirRegla({ leyenda: "123 456", signo: -1 }), /vacía/);
+});

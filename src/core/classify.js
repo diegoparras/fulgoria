@@ -71,6 +71,16 @@ export function textoSugerido(descripcion) {
 }
 
 /**
+ * Leyenda sin datos del cliente, para mandar a una IA externa o a un diagnóstico: sin números (CUIT,
+ * CBU, cheques, comprobantes, importes → "#"), sin correos, solo letras. El servidor aplica la misma
+ * limpieza (server/ia.js) por si acaso. Lo que queda puede tener un nombre: por eso se muestra antes.
+ */
+export function leyendaAnonima(descripcion) {
+  return normText(descripcion).replace(/\S*@\S*/g, " ").replace(/\S*\d\S*/g, "#").replace(/[^A-Z# ]+/g, " ")
+    .replace(/#(\s*#)+/g, "#").replace(/\s+/g, " ").trim().split(" ").slice(0, 14).join(" ").slice(0, 100).trim();
+}
+
+/**
  * Clasifica un movimiento por su descripción.
  * @param {{ descripcion: string, cents: number }} mov
  * @param {Array<{tipo:string, grupo:string, re:RegExp|string, signo?:number}>} [extraRules] reglas del
