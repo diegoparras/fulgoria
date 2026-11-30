@@ -349,6 +349,44 @@ function crearPersistencia({ dataDir, almacenamiento = "disco", s3 = {}, clave, 
       };
     },
 
+    // ---------------- alertas: lo que necesita a alguien del estudio, en toda la cartera.
+    // Se calculan en el momento (no se guardan): cambian solas al trabajar el mes.
+    alertas({ hoy = ahora().slice(0, 10), diasPendiente = 90 } = {}) {
+      const mesActual = hoy.slice(0, 7), mesPasado = mesAnterior(mesActual);
+      const filas = q(`SELECT p.*, c.nombre AS cuenta_nombre, k.id AS cliente_id, k.nombre AS cliente_nombre FROM periodos p
+        JOIN cuentas c ON c.id = p.cuenta_id JOIN clientes k ON k.id = c.cliente_id WHERE k.archivado = 0`).all();
+      const out = [];
+      const de = (r, tipo, nivel, texto, extra = {}) => out.push({ clave: `${tipo}:${r.cuenta_id}:${r.periodo}`, tipo, nivel, texto, clienteId: r.cliente_id, cliente: r.cliente_nombre, cuentaId: r.cuenta_id, cuenta: r.cuenta_nombre, periodo: r.periodo, ...extra });
+      const ultimo = new Map();
+      for (const r of filas) {
+        if (!ultimo.has(r.cuenta_id) || ultimo.get(r.cuenta_id).periodo < r.periodo) ultimo.set(r.cuenta_id, r);
+        if (r.estado === "cerrado") continue;
+        const res = J(r.resumen) || {};
+        if (res.diferenciaNoExplicada) de(r, "diferencia", "rojo", "Diferencia no explicada", { cents: res.diferenciaNoExplicada });
+        if (r.estado === "preparado") de(r, "por_revisar", "amarillo", `Preparado${r.preparo ? ` por ${r.preparo}` : ""}: falta revisar`);
+        if (r.periodo < mesPasado) de(r, "sin_cerrar", "amarillo", `Sigue ${r.estado === "borrador" ? "en borrador" : r.estado === "preparado" ? "preparado" : "revisado"}: falta cerrarlo`);
+        if (res.fiscal?.soloBanco) de(r, "fiscal", "amarillo", `${res.fiscal.soloBanco === 1 ? "1 retención o percepción cobrada y no informada" : `${res.fiscal.soloBanco} retenciones o percepciones cobradas y no informadas`}`, { cents: res.fiscal.soloBancoCents ?? null });
+      }
+      // Pendientes viejos: en el último mes de cada cuenta, lo que lleva más de N días sin resolverse.
+      for (const r of ultimo.values()) {
+        const fin = `${r.periodo}-28`, limite = new Date(Date.parse(fin) - diasPendiente * 86400e3).toISOString().slice(0, 10);
+        const viejos = (J(r.pendientes) || []).filter((m) => m.fecha && m.fecha < limite);
+        if (viejos.length) de(r, "pendientes_viejos", "amarillo", `${viejos.length === 1 ? "1 partida pendiente" : `${viejos.length} partidas pendientes`} de hace más de ${diasPendiente} días`, { cents: viejos.reduce((s, m) => s + (m.cents || 0), 0) });
+      }
+      // Respuestas del cliente que llegaron después de la última vez que se trabajó el mes.
+      const porMes = new Map(filas.map((r) => [`${r.cuenta_id}|${r.periodo}`, r]));
+      const peds = q(`SELECT p.*, c.nombre AS cuenta_nombre, k.id AS cliente_id, k.nombre AS cliente_nombre FROM pedidos p
+        JOIN cuentas c ON c.id = p.cuenta_id JOIN clientes k ON k.id = c.cliente_id WHERE p.anulado = 0 AND p.respondido IS NOT NULL AND k.archivado = 0`).all();
+      for (const pd of peds) {
+        const per = porMes.get(`${pd.cuenta_id}|${pd.periodo}`);
+        if (per && (per.estado === "cerrado" || (per.actualizado && per.actualizado >= pd.respondido))) continue;
+        const n = Object.keys(J(pd.respuestas) || {}).length;
+        de(pd, "respuesta_cliente", "info", `El cliente respondió ${n === 1 ? "1 partida" : `${n} partidas`}`, { clave: `respuesta_cliente:${pd.id}:${pd.respondido}`, fecha: pd.respondido });
+      }
+      const orden = { rojo: 0, amarillo: 1, info: 2 };
+      return out.sort((a, b) => orden[a.nivel] - orden[b.nivel] || (b.periodo > a.periodo ? 1 : b.periodo < a.periodo ? -1 : 0) || a.cliente.localeCompare(b.cliente));
+    },
+
     // ---------------- plantillas compartidas (banco = Extractor, mayor = Conciliar)
     plantillas(tipo) {
       return q(`SELECT * FROM plantillas ${tipo ? "WHERE tipo = ?" : ""} ORDER BY nombre COLLATE NOCASE`).all(...(tipo ? [tipo] : []))

@@ -32,7 +32,7 @@ const ICON = {
   sheet: svg(18, '<rect x="3" y="3" width="18" height="18" rx="2"/><path d="M3 9h18M3 15h18M9 3v18"/>'),
 };
 // Lo que llega del servidor (o de un mes anterior) puede traer cualquier cosa: solo colores conocidos y fechas escapadas.
-const COLORES = new Set(["verde", "amarillo", "rojo"]);
+const COLORES = new Set(["verde", "amarillo", "rojo", "azul"]);
 const dot = (c, lg) => `<span class="dot ${COLORES.has(c) ? c : "amarillo"}${lg ? " lg" : ""}"></span>`;
 const fmtISO = (iso) => esc(fmtISOcrudo(typeof iso === "string" ? iso : ""));
 
@@ -491,7 +491,7 @@ function renderFiscal(rec) {
   const titulo = fz.ok ? `Conciliación fiscal: todo lo que cobró el banco figura en ARCA` : `Conciliación fiscal: ${fz.soloBanco.length ? `${plural(fz.soloBanco.length, "cobro")} sin informar` : ""}${fz.soloBanco.length && fz.soloRegistro.length ? " · " : ""}${fz.soloRegistro.length ? `${plural(fz.soloRegistro.length, "registro")} sin débito en este extracto` : ""}`;
   el.innerHTML = `<details class="c-card" data-k="fiscal"${fz.ok ? "" : " open"}><summary>${dot(fz.ok ? "verde" : fz.soloBanco.length ? "rojo" : "amarillo")}<span class="t">${esc(titulo)}</span><span class="acts">${btnArcanum}</span><span class="chev">${ICON.chev}</span></summary>
     <div class="c-card-body">
-      <div class="c-tablero"><table><thead><tr><th>Impuesto</th><th class="num">Cobró el banco</th><th class="num">Figura en el registro</th><th class="num">Diferencia</th></tr></thead><tbody>${filas}</tbody></table></div>
+      <div class="c-tablero"><table><thead><tr><th>Impuesto</th><th class="num">Cobró el banco</th><th class="num">Informado</th><th class="num">Diferencia</th></tr></thead><tbody>${filas}</tbody></table></div>
       ${soloB ? `<div class="c-nota"><b>Cobradas por el banco y no informadas.</b> Así no se pueden computar: pedile al agente (el banco) que las informe o la constancia.</div>${soloB}` : ""}
       ${soloR ? `<div class="c-nota"><b>Informadas y sin débito en este extracto.</b> Puede ser otra cuenta del cliente, otro período, o un error del agente.</div>${soloR}` : ""}
       <div class="c-nota">Coinciden partida por partida: ${fz.coinciden.length}${fz.coincidenPorTotal.length ? ` · por total del mes: ${esc(fz.coincidenPorTotal.map((k) => IMPUESTOS[k]).join(", "))}` : ""}. Registros: ${esc(fz.fuentes.join(", "))}.</div>
@@ -1313,6 +1313,26 @@ async function iniciarEstudio() {
   $("dondeQueda").textContent = `Los documentos se guardan en el ${r.body.almacenamiento === "s3" ? "almacenamiento" : "servidor"} del estudio${r.body.cifrado ? ", cifrados" : ""}.`;
   await sincronizarPlantillas();
   await cargarClientes();
+  refrescarAlertas(0);
+}
+
+// ---------------- alertas: lo que necesita a alguien en toda la cartera (contador en "Tablero")
+const NIVEL_ALERTA = { rojo: "rojo", amarillo: "amarillo", info: "azul" };
+let alertasTimer = 0;
+function refrescarAlertas(ms = 1500) {
+  clearTimeout(alertasTimer);
+  alertasTimer = setTimeout(async () => {
+    const r = await srv("GET", "/alertas");
+    if (!r.ok) return;
+    est.alertas = r.body.alertas;
+    const n = est.alertas.length, rojas = est.alertas.filter((a) => a.nivel === "rojo").length;
+    $("verTablero").innerHTML = `Tablero${n ? ` <span class="c-badge${rojas ? " rojo" : ""}" title="${n} alerta${n === 1 ? "" : "s"}">${n}</span>` : ""}`;
+  }, ms);
+}
+function alertasHtml(lista) {
+  if (!lista?.length) return `<p class="muted" style="font-size:13px">Sin alertas: nada esperando a nadie.</p>`;
+  const mesTxt = (m) => new Date(m + "-15T12:00:00Z").toLocaleDateString("es-AR", { month: "short", year: "numeric", timeZone: "UTC" });
+  return `<div class="c-alertas">${lista.slice(0, 60).map((a) => `<button class="c-alerta" data-abrir="${a.clienteId}|${a.cuentaId}|${a.periodo}">${dot(NIVEL_ALERTA[a.nivel] || "amarillo")}<span><b>${esc(a.cliente)}</b> · ${esc(a.cuenta)} · ${esc(mesTxt(a.periodo))}<small>${esc(a.texto)}${a.cents ? ` · ${fmtCents(Math.abs(a.cents))}` : ""}</small></span></button>`).join("")}${lista.length > 60 ? `<p class="muted">y ${lista.length - 60} más…</p>` : ""}</div>`;
 }
 
 // Las plantillas (de banco y de mayor) son del estudio: se bajan al empezar y quedan disponibles.
@@ -1434,6 +1454,7 @@ function cuerpoGuardado() {
     resumen: {
       estado: rec.resumen.estado, diferenciaNoExplicada: rec.diferenciaNoExplicada, atencion: rec.bandeja.filter((t) => t.certeza !== "verde").length,
       saldos: rec.saldos, movimientosBanco: rec.resumen.movimientosBanco, emparejadosVerde: rec.resumen.emparejadosVerde, pendientes: rec.resumen.pendientes,
+      fiscal: state.fiscal ? { ok: state.fiscal.ok, soloBanco: state.fiscal.soloBanco.length, soloBancoCents: state.fiscal.soloBanco.reduce((a, b) => a + b.cents, 0), soloRegistro: state.fiscal.soloRegistro.length } : null,
     },
     pendientes,
     resultado: { papel: state.papel, ajustes: rec.ajustes },
@@ -1458,6 +1479,7 @@ async function guardarPeriodo(accion) {
   if (est.abierto !== destino) return r.ok; // mientras guardaba se abrió otro mes: no pisar su estado
   if (r.ok) {
     est.per = r.body; est.ultimo = firma;
+    refrescarAlertas();
     setGuardado(`Guardado · ${new Date().toLocaleTimeString("es-AR", { hour: "2-digit", minute: "2-digit" })}`);
     document.body.classList.toggle("solo-lectura", soloLectura());
     renderFlujo();
@@ -1687,7 +1709,16 @@ $("verTablero").addEventListener("click", async () => {
     }).join("");
     return `<tr><td><b>${esc(c.nombre)}</b><div class="muted">${esc(cu.nombre)}${cu.banco ? " · " + esc(cu.banco) : ""}</div></td>${celdas}</tr>`;
   })).join("");
-  abrirModal("Tablero de cartera", `<p>Estado de cada cuenta por mes. Tocá una celda para abrirla.</p><div class="c-tablero"><table><thead><tr><th>Cliente y cuenta</th>${meses.map((m) => `<th class="cel">${mesTxt(m)}</th>`).join("")}</tr></thead><tbody>${filas || `<tr><td colspan="${meses.length + 1}" class="vacio">Todavía no hay clientes. Creá el primero con “+ Cliente”.</td></tr>`}</tbody></table></div>`, { ancho: true });
+  const ultimos = meses.slice(-3);
+  const lista = clientes.flatMap((c) => c.cuentas.map((cu) => `<div class="c-cta"><div><b>${esc(c.nombre)}</b><div class="muted">${esc(cu.nombre)}</div></div><div class="c-cta-meses">${ultimos.map((m) => {
+    const p = cu.periodos[m];
+    const color = !p ? null : p.estado === "cerrado" ? "verde" : p.semaforo || "amarillo";
+    return `<button data-abrir="${c.id}|${cu.id}|${m}" class="${p ? "" : "vacio"}">${p ? dot(color) : ""}<span>${mesTxt(m)}</span><small>${p ? ESTADO_TXT[p.estado] : "—"}</small></button>`;
+  }).join("")}</div></div>`)).join("");
+  const al = await srv("GET", "/alertas");
+  if (al.ok) est.alertas = al.body.alertas;
+  abrirModal("Tablero de cartera", `<h3 class="c-sub">Alertas${est.alertas?.length ? ` (${est.alertas.length})` : ""}</h3>${alertasHtml(est.alertas)}
+    <h3 class="c-sub">Cartera</h3><p class="muted" style="font-size:13px">Estado de cada cuenta por mes. Tocá una celda para abrirla.</p><div class="c-cartera-lista">${lista || `<p class="vacio">Todavía no hay clientes.</p>`}</div><div class="c-tablero c-cartera-tabla"><table><thead><tr><th>Cliente y cuenta</th>${meses.map((m) => `<th class="cel">${mesTxt(m)}</th>`).join("")}</tr></thead><tbody>${filas || `<tr><td colspan="${meses.length + 1}" class="vacio">Todavía no hay clientes. Creá el primero con “+ Cliente”.</td></tr>`}</tbody></table></div>`, { ancho: true });
 });
 document.addEventListener("click", async (e) => {
   const b = e.target.closest("[data-abrir], [data-flujo]");

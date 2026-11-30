@@ -114,6 +114,8 @@ if (PERSISTENCIA) {
     revisionIndependiente: String(process.env.REVISION_INDEPENDIENTE || "off").toLowerCase() === "on",
   });
 }
+// Avisos por webhook (n8n u otro): opcional, con ALERTAS_WEBHOOK. Ver server/avisos.js.
+const avisos = persistencia ? require("./server/avisos.js").crearAvisos(persistencia) : null;
 // --- IA para bancos nuevos (opcional). Recibe solo el esqueleto anónimo del extracto (posiciones y
 //     tipos de celda, nunca datos) y propone columnas; la regla del saldo decide en el navegador.
 //     La configura un admin desde Conciliar → IA (queda en la base, con la clave cifrada) o, si no,
@@ -356,6 +358,7 @@ if (persistencia) {
       const out = await persistencia.adjuntarComprobante(req.params.token, String(req.query.clave || ""), { nombre, mime, datos });
       if (out.error === 404) return noExiste(res);
       if (out.error) return res.status(out.error).json({ error: out.error, mensaje: out.msg });
+      avisos?.revisarPronto();
       res.status(201).json(out.pedido);
     } catch (e) { next(e); }
   });
@@ -374,6 +377,7 @@ if (persistencia) {
     const r = req.body?.respuestas;
     if (!r || typeof r !== "object" || Array.isArray(r)) return res.status(400).json({ error: 400, mensaje: "Respuestas inválidas." });
     const pd = TOKEN_RE.test(req.params.token) && persistencia.responderPedido(req.params.token, r);
+    if (pd) avisos?.revisarPronto();
     pd ? res.json(pd) : noExiste(res);
   });
 }
@@ -401,7 +405,7 @@ app.get("/api/novedades", (req, res) => {
 if (persistencia) {
   const { crearApi } = require("./server/api.js");
   const modoUsuarios = !AUTH_ENABLED ? "sin_login" : AUTH_MODE === "federado" ? "lockatus" : "local";
-  app.use("/api/v1", crearApi(persistencia, { maxDocMB: Number(process.env.DOC_MAX_MB || 25), usuario: identidad, modoUsuarios, ia: gestorIA, arcanum: crearArcanum(persistencia) }));
+  app.use("/api/v1", crearApi(persistencia, { maxDocMB: Number(process.env.DOC_MAX_MB || 25), usuario: identidad, modoUsuarios, ia: gestorIA, arcanum: crearArcanum(persistencia), avisos }));
   console.log(`[fulgoria] persistencia ON · base ${path.join(DATA_DIR, "fulgoria.sqlite")} · documentos en ${persistencia.almacenamiento}${persistencia.cifrado ? " (cifrados)" : ""}`);
 } else {
   app.get("/api/v1/estado", (req, res) => res.json({ persistencia: false }));
@@ -453,7 +457,8 @@ if (require.main === module) {
     if (!persistencia) { console.error("PERSISTENCIA=off: no hay base que copiar."); process.exit(1); }
     persistencia.backup().then((b) => { console.log(`Copia guardada: ${b.clave} (${b.bytes} bytes)`); process.exit(0); }).catch((e) => { console.error(e.message); process.exit(1); });
   } else {
+    avisos?.iniciar();
     app.listen(PORT, () => console.log(`Fulgoria escuchando en http://localhost:${PORT}  ·  login: ${AUTH_ENABLED ? "ON" : "OFF"}  ·  persistencia: ${PERSISTENCIA ? "ON" : "OFF"}`));
   }
 }
-module.exports = { app, persistencia };
+module.exports = { app, persistencia, avisos };
