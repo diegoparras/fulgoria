@@ -25,6 +25,12 @@ seccion aca: sin ella el CI no publica la imagen.
   Viaja solo la leyenda sin numeros, y se ve antes de preguntar.
 - **Diagnostico anonimo**: un archivo con la forma de lo que paso (formatos, columnas, conteos,
   como se emparejo) sin importes, fechas, nombres ni CUIT, para mandar cuando algo no se lee bien.
+- **Ajustes del estudio en la pantalla**: un solo boton Ajustes (admin) con IA, ARCANUM, alertas por
+  webhook y usuarios. Todo lo que antes iba en el .env se configura desde ahi (las claves, cifradas)
+  y manda sobre el .env. El webhook tiene "Mandar una prueba".
+- **Formatos de asientos en XML y en dos archivos**: el formato del sistema contable tambien se
+  aprende de un ejemplo en XML (se genera el mismo XML) o de dos archivos, cabeceras y movimientos
+  (se generan los dos, juntos en un .zip). Se reconoce el numero de renglon dentro del asiento.
 
 ### Cambiado
 - **Celular**: la conciliacion entra en la pantalla y el tablero se ve como tarjetas.
