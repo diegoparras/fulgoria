@@ -94,3 +94,11 @@ test("si el banco dice otra tarjeta, queda para revisar; sin liquidación, sigue
   const lejos = conciliar([B("B1", "2026-06-20", 9632200, "ACRED LIQ VISA")], [], liquidaciones);
   assert.notEqual(lejos.pendientes.find((x) => x.id === "B1").tipo, "liquidacion_tarjeta");
 });
+
+test("una acreditación de tarjetas ya asentada no se arrastra al mes siguiente", async () => {
+  const { arrastreSiguiente } = await import("../src/core/index.js");
+  const { liquidaciones } = leerLiquidaciones(filas);
+  const rec = conciliar([B("B1", "2026-06-04", 9632200, "ACRED LIQ VISA 100234")], [], liquidaciones);
+  assert.deepEqual(arrastreSiguiente(rec, ["B1"]), []);
+  assert.equal(arrastreSiguiente(rec, []).length, 1);
+});

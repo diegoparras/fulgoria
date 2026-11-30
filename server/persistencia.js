@@ -263,9 +263,17 @@ function crearPersistencia({ dataDir, almacenamiento = "disco", s3 = {}, clave, 
     periodo(cuentaId, periodo) {
       const p = filaPeriodo(q("SELECT * FROM periodos WHERE cuenta_id = ? AND periodo = ?").get(cuentaId, periodo));
       const ant = filaPeriodo(q("SELECT * FROM periodos WHERE cuenta_id = ? AND periodo = ?").get(cuentaId, mesAnterior(periodo)));
+      // Otras cuentas del mismo cliente en el mismo mes: sus movimientos del banco pendientes sirven
+      // para reconocer transferencias entre cuentas propias.
+      const cu = q("SELECT * FROM cuentas WHERE id = ?").get(cuentaId);
+      const otras = cu ? q("SELECT c.*, p.pendientes AS pend FROM cuentas c JOIN periodos p ON p.cuenta_id = c.id AND p.periodo = ? WHERE c.cliente_id = ? AND c.id <> ?").all(periodo, cu.cliente_id, cuentaId) : [];
       return {
         periodo: p || null, // null si todavía no se empezó
         anterior: ant ? { periodo: ant.periodo, estado: ant.estado, pendientes: ant.pendientes || [], saldos: ant.resumen?.saldos || null } : null,
+        otrasCuentas: otras.map((o) => ({
+          cuentaId: o.id, nombre: o.nombre, banco: o.banco, cuentaContable: J(o.mandos)?.cuentas?.banco || null,
+          pendientes: (J(o.pend) || []).filter((m) => m.lado === "banco" && Number.isInteger(m.cents)).map(({ id, fecha, cents, descripcion }) => ({ id, fecha, cents, descripcion })),
+        })),
       };
     },
     /**

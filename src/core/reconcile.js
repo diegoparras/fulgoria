@@ -9,6 +9,7 @@ import { matchAll, subsetSums, pairKey } from "./match.js";
 import { asientoLiquidacion, marcaDe } from "./tarjetas.js";
 import { classifyAll, GRUPOS_AJUSTABLES } from "./classify.js";
 import { daysBetween, fmtISO } from "./dates.js";
+import { normText } from "./text.js";
 import { fmtCents, sumCents } from "./money.js";
 
 /**
@@ -24,6 +25,7 @@ import { fmtCents, sumCents } from "./money.js";
 export const TIPOS_PENDIENTE = {
   ajuste_bancario: "Débito/crédito del banco a registrar (impuestos, gastos, intereses)",
   liquidacion_tarjeta: "Acreditación de una liquidación de tarjetas, a registrar",
+  transferencia_propia: "Transferencia entre cuentas del mismo cliente",
   credito_no_identificado: "Crédito del banco sin identificar",
   debito_no_identificado: "Débito del banco sin identificar",
   cheque_pendiente: "Cheque emitido pendiente de débito",
@@ -46,7 +48,7 @@ export const TIPOS_PENDIENTE = {
  *   (regla del saldo)? Si alguna no lo está, NADA se confirma solo: los verdes pasan a amarillo. Sin
  *   este dato, el extracto se da por no verificado cuando no se leyeron sus saldos.
  */
-export function reconcile({ banco, libros, arrastre = [], saldos, periodo, cfg, reglas = [], decisiones = {}, lectura = {}, liquidaciones = [] }) {
+export function reconcile({ banco, libros, arrastre = [], saldos, periodo, cfg, reglas = [], decisiones = {}, lectura = {}, liquidaciones = [], otrasCuentas = [], cuentaPropia = null }) {
   const arr = arrastre.map((m) => ({ ...m, arrastre: true }));
   const poolB = [...arr.filter((m) => m.lado === "banco"), ...banco];
   const poolL = [...arr.filter((m) => m.lado === "libros"), ...libros];
@@ -57,7 +59,10 @@ export function reconcile({ banco, libros, arrastre = [], saldos, periodo, cfg, 
   const { matches, libresBanco: libresB0, libresLibros: libresL0 } = matchAll(poolB, poolL, cfg, decisiones, { clasif });
   // Liquidaciones de tarjetas: explican créditos del banco que el libro no tiene (o tiene en bruto).
   const liq = aplicarLiquidaciones({ liquidaciones, libresBanco: libresB0, libresLibros: libresL0, matches, decisiones });
-  const libresBanco = libresB0.filter((m) => !liq.usadosB.has(m.id)), libresLibros = libresL0.filter((m) => !liq.usadosL.has(m.id));
+  const libresB1 = libresB0.filter((m) => !liq.usadosB.has(m.id)), libresLibros = libresL0.filter((m) => !liq.usadosL.has(m.id));
+  // Transferencias entre cuentas del mismo cliente (la otra cuenta ya conciliada en el mismo mes).
+  const trf = aplicarTransferencias({ libresBanco: libresB1, otrasCuentas, clasif });
+  const libresBanco = libresB1.filter((m) => !trf.usados.has(m.id));
 
   // Lectura no verificada → ningún emparejamiento automático queda confirmado. Un verde sobre datos
   // mal leídos es exactamente el error que el producto no puede cometer.
@@ -74,6 +79,10 @@ export function reconcile({ banco, libros, arrastre = [], saldos, periodo, cfg, 
   // --- Pendientes ---
   const pc = cfg.pendientes;
   const pendientes = [];
+  for (const x of trf.pares) pendientes.push({
+    id: x.banco.id, lado: "banco", tipo: "transferencia_propia", certeza: x.certeza, antiguedadDias: daysBetween(x.banco.fecha, periodo.hasta) ?? 0,
+    motivo: x.motivo, otraCuenta: { cuentaId: x.cuenta.cuentaId, nombre: x.cuenta.nombre, movimiento: x.otro.id },
+  });
   for (const x of liq.aRegistrar) pendientes.push({
     id: x.banco.id, lado: "banco", tipo: "liquidacion_tarjeta", certeza: x.certeza, antiguedadDias: daysBetween(x.banco.fecha, periodo.hasta) ?? 0,
     motivo: x.motivo, liquidaciones: x.liqs.map((l) => l.id),
@@ -125,6 +134,13 @@ export function reconcile({ banco, libros, arrastre = [], saldos, periodo, cfg, 
   }
 
   const ajustes = proponerAjustes(pendientes.filter((p) => p.tipo === "ajuste_bancario"), byId, cfg);
+  // Transferencias propias: el asiento se propone UNA vez, en la cuenta que recibe la plata (en la
+  // que la envía, la partida queda explicada sin asiento, para no duplicarlo).
+  const bancoEsta = cuentaPropia || cfg.cuentas.banco;
+  for (const x of trf.pares.filter((x) => x.banco.cents > 0)) {
+    const otra = x.cuenta.cuentaContable || x.cuenta.nombre, abs = x.banco.cents;
+    ajustes.push({ id: "A" + (ajustes.length + 1), fecha: x.banco.fecha, tipo: "transferencia_propia", certeza: x.certeza, origen: [x.banco.id], concepto: `Transferencia desde ${x.cuenta.nombre}`, lineas: [{ cuenta: bancoEsta, debe: abs, haber: 0 }, { cuenta: otra, debe: 0, haber: abs }] });
+  }
   // Asientos de las liquidaciones: completos (Banco neto + descuentos / Tarjetas a cobrar bruto) o, si
   // la venta bruta ya estaba en el libro del banco, solo los descuentos.
   for (const x of [...liq.aRegistrar, ...liq.conLibro]) {
@@ -163,6 +179,33 @@ export function reconcile({ banco, libros, arrastre = [], saldos, periodo, cfg, 
       estado: diferenciaNoExplicada !== 0 || rojos || !lecturaOk ? "rojo" : amarillos ? "amarillo" : "verde",
     },
   };
+}
+
+// --- Transferencias entre cuentas del mismo cliente ---
+// Un débito de esta cuenta y un crédito pendiente de otra cuenta del cliente (o al revés), por el
+// mismo importe y a no más de 3 días, son la misma transferencia. Verde si son del mismo día o del
+// siguiente y alguna de las dos leyendas dice transferencia; si no, amarillo para confirmar.
+const TRANSF_RE = /TRANSF|\bTRF\b|\bTEF\b|DEBIN|\bCBU\b|\bCVU\b|ENTRE CUENTAS|CTAS? PROPIAS|PROPIA/;
+function aplicarTransferencias({ libresBanco, otrasCuentas, clasif }) {
+  const usados = new Set(), usadosOtros = new Set(), pares = [];
+  if (!otrasCuentas.length) return { usados, pares };
+  const otros = otrasCuentas.flatMap((c) => (c.pendientes || []).map((m) => ({ cuenta: c, m })));
+  for (const b of [...libresBanco].sort((x, y) => x.fecha.localeCompare(y.fecha))) {
+    // Lo que el clasificador ya reconoce como impuesto, gasto o interés del banco no es una transferencia.
+    const c = clasif.get(b.id);
+    if (c && c.grupo !== "operativo" && c.grupo !== "desconocido") continue;
+    const cands = otros.filter((o) => !usadosOtros.has(`${o.cuenta.cuentaId}:${o.m.id}`) && o.m.cents === -b.cents && Math.abs(daysBetween(o.m.fecha, b.fecha) ?? 99) <= 3)
+      .sort((x, y) => Math.abs(daysBetween(x.m.fecha, b.fecha)) - Math.abs(daysBetween(y.m.fecha, b.fecha)));
+    if (!cands.length) continue;
+    const o = cands[0];
+    usados.add(b.id); usadosOtros.add(`${o.cuenta.cuentaId}:${o.m.id}`);
+    const dias = Math.abs(daysBetween(o.m.fecha, b.fecha));
+    const pareceTransf = TRANSF_RE.test(normText(b.descripcion)) || TRANSF_RE.test(normText(o.m.descripcion));
+    const certeza = dias <= 1 && pareceTransf && cands.filter((x) => Math.abs(daysBetween(x.m.fecha, b.fecha)) === dias).length === 1 ? "verde" : "amarillo";
+    const sentido = b.cents > 0 ? `vino de ${o.cuenta.nombre}` : `fue a ${o.cuenta.nombre}`;
+    pares.push({ banco: b, cuenta: o.cuenta, otro: o.m, certeza, motivo: `${sentido} (${fmtISO(o.m.fecha)}, mismo importe)${b.cents < 0 ? "; el asiento se propone en la conciliación de la cuenta que recibe" : ""}${certeza === "amarillo" ? " · confirmar" : ""}` });
+  }
+  return { usados, pares };
 }
 
 // --- Liquidaciones de tarjetas ---
@@ -281,6 +324,8 @@ function armarBandeja({ matches, pendientes, byId, diferenciaNoExplicada, apertu
   const am = matches.filter((m) => m.certeza === "amarillo");
   add("emparejamientos_a_confirmar", "amarillo", `${am.length} emparejamiento${n(am.length)} para confirmar`, am.flatMap((m) => m.banco), "confirmar", { matches: am.map((m) => m.id) });
 
+  const tp = de("transferencia_propia");
+  add("transferencias_propias", pendientes.some((p) => p.tipo === "transferencia_propia" && p.certeza !== "verde") ? "amarillo" : "verde", `${tp.length} transferencia${n(tp.length)} entre cuentas del cliente`, tp, tp.some((id) => byId.get(id).cents > 0) ? "generar_asientos" : "ninguna");
   const lt = de("liquidacion_tarjeta");
   add("liquidaciones_tarjeta", pendientes.some((p) => p.tipo === "liquidacion_tarjeta" && p.certeza !== "verde") ? "amarillo" : "verde", `${lt.length} ${lt.length === 1 ? "acreditación" : "acreditaciones"} de tarjetas explicada${n(lt.length)} por su liquidación, lista${n(lt.length)} para asentar`, lt, "generar_asientos");
   const aj = de("ajuste_bancario");
@@ -306,7 +351,7 @@ function armarBandeja({ matches, pendientes, byId, diferenciaNoExplicada, apertu
 export function arrastreSiguiente(rec, ajustesAceptados = []) {
   const ok = new Set(ajustesAceptados);
   return rec.pendientes
-    .filter((p) => !(p.tipo === "ajuste_bancario" && ok.has(p.id)))
+    .filter((p) => !((p.tipo === "ajuste_bancario" || p.tipo === "liquidacion_tarjeta" || p.tipo === "transferencia_propia") && ok.has(p.id)))
     .map((p) => {
       const { arrastre, ...m } = rec.movimientos[p.id];
       return { ...m, periodo: m.periodo || rec.periodo.hasta.slice(0, 7) };

@@ -363,3 +363,18 @@ test("reglas del estudio compartidas: solo se aceptan con forma de regla", async
   assert.deepEqual(lista.map((x) => x.plantilla.cuenta), ["5.2.10 Seguros"]);
   assert.equal((await api("DELETE", `/plantillas/${lista[0].id}`)).status, 204);
 });
+
+test("al abrir un mes vienen los pendientes del banco de las otras cuentas del cliente (transferencias propias)", async () => {
+  const cli = (await api("POST", "/clientes", { nombre: "Cliente con dos cuentas" })).body;
+  const a = (await api("POST", `/clientes/${cli.id}/cuentas`, { nombre: "Banco Río cuenta corriente" })).body;
+  const b = (await api("POST", `/clientes/${cli.id}/cuentas`, { nombre: "Mercado Pago" })).body;
+  const otro = (await api("POST", "/clientes", { nombre: "Otro cliente" })).body;
+  const c = (await api("POST", `/clientes/${otro.id}/cuentas`, { nombre: "Ajena" })).body;
+  const pend = [{ id: "2026-06:B4", lado: "banco", fecha: "2026-06-12", cents: -8000000, descripcion: "Retiro a cuenta bancaria", periodo: "2026-06" }, { id: "2026-06:L1", lado: "libros", fecha: "2026-06-30", cents: 100, descripcion: "x", periodo: "2026-06" }];
+  assert.equal((await api("PUT", `/cuentas/${b.id}/periodos/2026-06`, { pendientes: pend })).status, 200);
+  assert.equal((await api("PUT", `/cuentas/${c.id}/periodos/2026-06`, { pendientes: pend })).status, 200);
+  const v = (await api("GET", `/cuentas/${a.id}/periodos/2026-06`)).body;
+  assert.equal(v.otrasCuentas.length, 1); // solo las del mismo cliente
+  assert.deepEqual(v.otrasCuentas[0].pendientes, [{ id: "2026-06:B4", fecha: "2026-06-12", cents: -8000000, descripcion: "Retiro a cuenta bancaria" }]); // solo el lado banco
+  assert.equal(v.otrasCuentas[0].nombre, "Mercado Pago");
+});
