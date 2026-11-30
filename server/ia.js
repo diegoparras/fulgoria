@@ -111,14 +111,14 @@ function proveedorAnthropic({ modelo, apiKey, url, temperatura }) {
     if (e instanceof Anthropic.APIError) return new Error(`Anthropic respondió ${e.status}: ${e.message}`);
     return e;
   };
-  const llamar = async (texto) => {
+  const llamar = async (texto, { sistema = SISTEMA, esquema = ESQUEMA } = {}) => {
     const fallback = CON_FALLBACK.has(modelo) ? { betas: ["server-side-fallback-2026-07-01"], fallbacks: "default" } : {};
     let r;
     for (;;) {
       try {
         r = await client.beta.messages.create({
-          model: modelo, max_tokens: 16000, system: SISTEMA,
-          output_config: { effort: "medium", format: { type: "json_schema", schema: ESQUEMA } },
+          model: modelo, max_tokens: 16000, system: sistema,
+          output_config: { effort: "medium", format: { type: "json_schema", schema: esquema } },
           messages: [{ role: "user", content: texto }],
           ...(conTemperatura ? { temperature: temperatura } : {}),
           ...fallback,
@@ -147,13 +147,13 @@ function proveedorCompatible({ modelo, apiKey, url, temperatura, nombre = "El pr
   const base = String(url).replace(/\/$/, "");
   const headers = { "content-type": "application/json", ...(apiKey ? { authorization: `Bearer ${apiKey}` } : {}) };
   let conTemperatura = temperatura != null;
-  const llamar = async (texto) => {
-    let formato = { type: "json_schema", json_schema: { name: "columnas", strict: true, schema: ESQUEMA } };
+  const llamar = async (texto, { sistema = SISTEMA, esquema = ESQUEMA, nombreEsquema = "columnas" } = {}) => {
+    let formato = { type: "json_schema", json_schema: { name: nombreEsquema, strict: true, schema: esquema } };
     for (let intento = 0; ; intento++) {
       const r = await fetch(base + "/chat/completions", {
         method: "POST", headers,
         body: JSON.stringify({
-          model: modelo, messages: [{ role: "system", content: SISTEMA }, { role: "user", content: texto }],
+          model: modelo, messages: [{ role: "system", content: sistema }, { role: "user", content: texto }],
           ...(formato ? { response_format: formato } : {}),
           ...(conTemperatura ? { temperature: temperatura } : {}),
         }),
@@ -234,6 +234,11 @@ function crearIA({ proveedor, modelo, apiKey, url, temperatura = null, maxPorHor
     ? proveedorAnthropic({ modelo: m, apiKey, url, temperatura: t })
     : proveedorCompatible({ modelo: m, apiKey, url: url || URL_POR_DEFECTO[p], temperatura: t, nombre: PROVEEDORES[p].nombre });
   const usos = new Map(); // usuario → marcas de tiempo (límite por hora: cada pedido cuesta)
+  const contar = (usuario) => {
+    const ahora = Date.now(), lista = (usos.get(usuario) || []).filter((x) => ahora - x < 3600e3);
+    if (lista.length >= maxPorHora) { const e = new Error(`Llegaste al máximo de ${maxPorHora} consultas a la IA por hora.`); e.status = 429; throw e; }
+    lista.push(ahora); usos.set(usuario, lista);
+  };
   const consultar = async (esqueleto) => {
     const lineas = sanear(esqueleto);
     if (lineas.length < 3) { const e = new Error("El esqueleto del extracto llegó vacío."); e.status = 400; throw e; }
@@ -243,10 +248,16 @@ function crearIA({ proveedor, modelo, apiKey, url, temperatura = null, maxPorHor
   return {
     disponible: true, proveedor: p, modelo: m, temperatura: t,
     async proponerColumnas(esqueleto, usuario = "?") {
-      const ahora = Date.now(), lista = (usos.get(usuario) || []).filter((x) => ahora - x < 3600e3);
-      if (lista.length >= maxPorHora) { const e = new Error(`Llegaste al máximo de ${maxPorHora} consultas a la IA por hora.`); e.status = 429; throw e; }
-      lista.push(ahora); usos.set(usuario, lista);
+      contar(usuario);
       return consultar(esqueleto);
+    },
+    /** Qué es una leyenda del banco (para "enseñar"). Solo viaja la leyenda sin números y el signo. */
+    async sugerirRegla({ leyenda, signo }, usuario = "?") {
+      const l = leyendaAnonima(leyenda);
+      if (l.replace(/[# ]/g, "").length < 3) { const e = new Error("La leyenda quedó vacía al quitarle los números."); e.status = 400; throw e; }
+      contar(usuario);
+      const texto = `Leyenda del extracto: «${l}»\nMovimiento: ${Number(signo) < 0 ? "débito (sale plata de la cuenta)" : "crédito (entra plata a la cuenta)"}`;
+      return validarRegla(await llamar(texto, { sistema: SISTEMA_REGLA, esquema: ESQUEMA_REGLA, nombreEsquema: "regla" }), l);
     },
     /** Prueba real de punta a punta con un esqueleto de ejemplo (para el admin). */
     async probar() { const t0 = Date.now(); const r = await consultar(ESQUELETO_PRUEBA); return { ms: Date.now() - t0, propuestas: r.propuestas.length }; },
@@ -254,4 +265,56 @@ function crearIA({ proveedor, modelo, apiKey, url, temperatura = null, maxPorHor
   };
 }
 
-module.exports = { crearIA, sanear, validarConfig, normalizarAjuste, PROVEEDORES, EXTERNOS, ESQUEMA, SISTEMA };
+// --- Sugerencia al "enseñar" una leyenda ---
+// La misma limpieza que src/core/classify.js (leyendaAnonima): sin números, correos ni signos.
+function leyendaAnonima(s) {
+  return String(s || "").normalize("NFD").replace(/[\u0300-\u036f]/g, "").toUpperCase().replace(/\s+/g, " ").trim()
+    .replace(/\S*@\S*/g, " ").replace(/\S*\d\S*/g, "#").replace(/[^A-Z# ]+/g, " ")
+    .replace(/#(\s*#)+/g, "#").replace(/\s+/g, " ").trim().split(" ").slice(0, 14).join(" ").slice(0, 100).trim();
+}
+// Las mismas claves que TIPOS_REGLA (src/core/classify.js), salvo "cuenta_propia" (el plan de
+// cuentas es del estudio: la IA no lo conoce).
+const TIPOS_IA = {
+  comision: "gasto o comisión del banco (mantenimiento, paquete, chequera, transferencia, tarjeta)",
+  iva_comision: "IVA sobre comisiones o gastos bancarios",
+  impuesto_25413: "impuesto a los débitos y créditos bancarios (ley 25.413)",
+  retencion_iibb: "retención o recaudación de Ingresos Brutos (SIRCREB, SIRCUPA)",
+  percepcion_iibb: "percepción de Ingresos Brutos",
+  percepcion_iva: "percepción de IVA (RG 2408 u otras)",
+  percepcion_ganancias: "percepción o retención de Ganancias",
+  interes_ganado: "interés ganado (plazo fijo, cuenta remunerada, fondo)",
+  interes_pagado: "interés o gasto financiero pagado (descubierto, préstamo, punitorio)",
+  identificar: "no es un gasto del banco: es un pago, cobro o transferencia con un tercero, que hay que identificar",
+};
+const ESQUEMA_REGLA = {
+  type: "object", additionalProperties: false, required: ["tipo", "texto", "explicacion", "confianza"],
+  properties: {
+    tipo: { type: "string", enum: Object.keys(TIPOS_IA) },
+    texto: { type: "string" },
+    explicacion: { type: "string" },
+    confianza: { type: "string", enum: ["alta", "media", "baja"] },
+  },
+};
+const SISTEMA_REGLA = `Clasificás leyendas de extractos bancarios argentinos. La leyenda llega sin números
+(cada número se reemplazó por #) y sin datos de la persona. Respondé:
+- tipo: uno de estos:
+${Object.entries(TIPOS_IA).map(([k, v]) => `  ${k}: ${v}`).join("\n")}
+- texto: la parte FIJA de la leyenda que identifica ese concepto en cualquier mes (dos a cuatro
+  palabras tal como aparecen en la leyenda, sin # y sin nombres de personas o empresas). Por
+  ejemplo, de «COM MANT CTA CTE PAQ #» → «COM MANT CTA CTE».
+- explicacion: una oración en castellano rioplatense, para un contador.
+- confianza: alta, media o baja. Si la leyenda puede ser dos cosas, baja.`;
+function validarRegla(salida, leyenda) {
+  if (!salida || !TIPOS_IA[salida.tipo]) throw Object.assign(new Error("La IA respondió algo que no es una regla."), { status: 502 });
+  // El texto tiene que estar en la leyenda (si no, la regla no tocaría nada): si no, las primeras palabras.
+  let texto = leyendaAnonima(salida.texto).replace(/#/g, " ").replace(/\s+/g, " ").trim();
+  if (!texto || !leyenda.includes(texto)) texto = leyenda.replace(/#/g, " ").split(/\s+/).filter((w) => w.length > 1).slice(0, 4).join(" ");
+  return {
+    tipo: salida.tipo, texto: texto.slice(0, 80),
+    explicacion: String(salida.explicacion || "").slice(0, 400),
+    confianza: ["alta", "media", "baja"].includes(salida.confianza) ? salida.confianza : "baja",
+    enviado: leyenda,
+  };
+}
+
+module.exports = { crearIA, sanear, leyendaAnonima, TIPOS_IA, validarConfig, normalizarAjuste, PROVEEDORES, EXTERNOS, ESQUEMA, SISTEMA };

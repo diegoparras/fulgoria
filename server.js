@@ -422,6 +422,15 @@ app.post("/api/ia/columnas", express.json({ limit: "256kb" }), async (req, res) 
   catch (e) { res.status(e.status || 502).json({ error: e.status || 502, mensaje: e.message }); }
 });
 
+app.post("/api/ia/regla", express.json({ limit: "8kb" }), async (req, res) => {
+  const ia = gestorIA.actual;
+  if (!ia.disponible) return res.status(404).json({ error: 404, mensaje: "La IA no está configurada." });
+  const yo = identidad(req) || { u: "?", rol: "lector" };
+  if (persistencia && !["preparador", "revisor", "admin"].includes(yo.rol)) return res.status(403).json({ error: 403, mensaje: "Tu rol no permite usar la IA." });
+  try { res.json(await ia.sugerirRegla({ leyenda: String(req.body?.leyenda || "").slice(0, 300), signo: Number(req.body?.signo) || 0 }, yo.u)); }
+  catch (e) { res.status(e.status || 502).json({ error: e.status || 502, mensaje: e.message }); }
+});
+
 // --- Estáticos: WHITELIST explícita. Nunca se sirven .env, server.js, node_modules ni
 //     samples/private (PII). Solo el ejemplo sintético es público. ---
 const staticOpts = { index: false, redirect: false };
