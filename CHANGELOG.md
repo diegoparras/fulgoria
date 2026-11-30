@@ -5,6 +5,36 @@ Formato basado en [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/) y
 [Versionado Semantico](https://semver.org/lang/es/). Cada deploy sube la version y agrega su
 seccion aca: sin ella el CI no publica la imagen.
 
+## [1.7.0] - 2026-11-30
+
+### Nuevo
+- **Conciliacion fiscal**: Fulgoria cruza las retenciones y percepciones que cobro el banco
+  (SIRCREB, IVA, IIBB, Ganancias, ley 25.413) contra lo que el agente informo. Se suelta el archivo
+  de Mis Retenciones de ARCA o el de SIRCREB (se reconocen por sus encabezados, o se indican las
+  columnas una vez). Resultado por impuesto: lo que coincide, lo cobrado y no informado (no se puede
+  computar: hay que reclamarlo) y lo informado que no esta en el extracto. Va tambien al papel de
+  trabajo (PDF y hoja Fiscal del Excel).
+- **ARCANUM**: con la conexion configurada (Conciliar -> ARCANUM, o el .env), cada mes trae Mis
+  Retenciones directo de ARCA para el CUIT del cliente, y lo guarda como evidencia. Solo lectura.
+- **Transferencias entre cuentas del mismo cliente**: un debito de una cuenta y el credito de otra
+  (por ejemplo, Mercado Pago al banco) se reconocen solos; el asiento se propone una sola vez.
+- **Alertas**: contador en el Tablero y lista de lo que espera a alguien (diferencias, meses por
+  revisar o sin cerrar, retenciones no informadas, pendientes viejos, respuestas del cliente).
+  Opcional: cada alerta nueva y cada cambio de estado de un mes por webhook (por ejemplo, a n8n).
+- **La IA sugiere al ensenar**: en una leyenda que Fulgoria no reconoce, la IA propone que es.
+  Viaja solo la leyenda sin numeros, y se ve antes de preguntar.
+- **Diagnostico anonimo**: un archivo con la forma de lo que paso (formatos, columnas, conteos,
+  como se emparejo) sin importes, fechas, nombres ni CUIT, para mandar cuando algo no se lee bien.
+
+### Cambiado
+- **Celular**: la conciliacion entra en la pantalla y el tablero se ve como tarjetas.
+- **Ensenar una regla vuelve a revisar**: un mes preparado o revisado al que le cambian las reglas
+  vuelve a borrador.
+
+### Corregido
+- Las liquidaciones de tarjetas y las transferencias propias aceptadas ya no pasan como pendientes
+  al mes siguiente.
+
 ## [1.6.0] - 2026-11-28
 
 ### Nuevo
