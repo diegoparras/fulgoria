@@ -5,6 +5,7 @@
 import { crearPdf, renglones } from "./pdf.js";
 import { fmtCents } from "./money.js";
 import { fmtISO } from "./dates.js";
+import { IMPUESTOS as IMP_TXT } from "./fiscal.js";
 
 const AZUL = "#1f4fa3", GRIS = "#5f6b7a", LINEA = "#c9d1db", FONDO = "#eef2f7", VERDE = "#1f8a5b", ROJO = "#c0392b";
 const fechaHora = (iso) => (iso ? new Date(iso).toLocaleString("es-AR", { dateStyle: "short", timeStyle: "short" }) : "");
@@ -14,7 +15,8 @@ const evid = (e) => (!e ? "" : e.page != null ? `${e.doc ? e.doc + " " : ""}p.${
 /**
  * @param {ReturnType<import("./workpaper.js").papelSaldoASaldo>} p
  * @param {{ ajustes?: Array, cliente?: string, cuenta?: string, banco?: string, estado?: string,
- *           preparo?: {u,en}, reviso?: {u,en}, cerro?: {u,en}, generado?: string }} extra
+ *           preparo?: {u,en}, reviso?: {u,en}, cerro?: {u,en}, generado?: string,
+ *           fiscal?: ReturnType<import("./fiscal.js").conciliarFiscal> & { fuentes?: string[] } }} extra
  * @returns {Uint8Array}
  */
 export function papelToPdf(p, extra = {}) {
@@ -105,6 +107,41 @@ export function papelToPdf(p, extra = {}) {
     }
   }
 
+  // --- Conciliación fiscal (si se cargaron Mis Retenciones o SIRCREB)
+  const fz = m.fiscal;
+  if (fz) {
+    lugar(70); y += 6;
+    doc.texto(X0, y, "Conciliación fiscal: retenciones y percepciones", { size: 10, bold: true, color: AZUL });
+    doc.texto(X1, y, fz.ok ? "SIN DIFERENCIAS" : "CON DIFERENCIAS", { size: 8.5, bold: true, color: fz.ok ? VERDE : ROJO, alinear: "der" }); y += 14;
+    const K = { imp: X0, b: X0 + 290, r: X0 + 390, d: X1 };
+    doc.texto(K.imp, y, "Impuesto", { size: 7.5, color: GRIS }); doc.texto(K.b, y, "Cobró el banco", { size: 7.5, color: GRIS, alinear: "der" });
+    doc.texto(K.r, y, "Figura en el registro", { size: 7.5, color: GRIS, alinear: "der" }); doc.texto(K.d, y, "Diferencia", { size: 7.5, color: GRIS, alinear: "der" }); y += 4;
+    doc.linea(X0, y, X1, y, { color: LINEA }); y += 11;
+    for (const v of Object.values(fz.porImpuesto)) {
+      lugar(13);
+      doc.texto(K.imp, y, v.nombre + (v.totalCoincide ? " (coincide el total del mes)" : ""), { size: 8.5 });
+      doc.texto(K.b, y, fmtCents(v.banco), { size: 8.5, alinear: "der" }); doc.texto(K.r, y, fmtCents(v.registro), { size: 8.5, alinear: "der" });
+      doc.texto(K.d, y, fmtCents(v.diferencia), { size: 8.5, alinear: "der", color: v.diferencia && !v.totalCoincide ? ROJO : undefined }); y += 13;
+    }
+    const lista = (titulo, items, texto) => {
+      if (!items.length) return;
+      lugar(30); y += 4;
+      doc.texto(X0, y, titulo, { size: 9, bold: true }); y += 12;
+      for (const i of items) {
+        const ls = renglones(texto(i), C.imp - C.desc - 10, 8.5);
+        lugar(ls.length * 10.5 + 3);
+        doc.texto(C.fecha, y, fmtISO(i.fecha), { size: 8.5 });
+        ls.forEach((l, k) => doc.texto(C.desc, y + k * 10.5, l, { size: 8.5 }));
+        doc.texto(C.imp, y, fmtCents(i.cents), { size: 8.5, alinear: "der" });
+        y += ls.length * 10.5 + 3;
+      }
+    };
+    lista("Cobradas por el banco que no figuran en el registro (no se pueden computar: reclamar al agente)", fz.soloBanco, (i) => `${IMP_TXT[i.impuesto] || i.impuesto} · ${i.descripcion}`);
+    lista("Figuran en el registro y no están en este extracto (otra cuenta, otro período o error del agente)", fz.soloRegistro, (i) => `${IMP_TXT[i.impuesto] || i.impuesto}${i.agente ? ` · ${i.agente}` : ""}${i.certificado ? ` · cert. ${i.certificado}` : ""}`);
+    lugar(14); y += 2;
+    doc.texto(X0, y, `Coinciden partida por partida: ${fz.coinciden.length}${fz.fuentes?.length ? ` · registros: ${fz.fuentes.join(", ")}` : ""}`, { size: 8, color: GRIS }); y += 12;
+  }
+
   // --- Resumen y firmas
   const r = p.resumen || {};
   lugar(90); y += 8;
@@ -157,8 +194,22 @@ export function papelToHojas(p, extra = {}) {
   for (const [k, v] of [["Preparó", m.preparo], ["Revisó", m.reviso], ["Cerró", m.cerro]]) f.push([k, quien(v)]);
   const asientos = [[B("Asiento"), B("Fecha"), B("Cuenta"), B("Debe"), B("Haber"), B("Concepto")]];
   for (const a of m.ajustes || []) for (const l of a.lineas) asientos.push([a.id, { fecha: a.fecha }, l.cuenta, l.debe ? pesos(l.debe) : null, l.haber ? pesos(l.haber) : null, a.concepto]);
-  return [
+  const hojas = [
     { nombre: "Conciliación", filas: f, anchos: [44, 46, 18, 16, 8, 24, 60] },
     { nombre: "Asientos", filas: asientos, anchos: [10, 12, 40, 16, 16, 60] },
   ];
+  const fz = m.fiscal;
+  if (fz) {
+    const g = [[B("Conciliación fiscal: retenciones y percepciones")], [fz.ok ? "Sin diferencias" : "Con diferencias"], []];
+    g.push([B("Impuesto"), B("Cobró el banco"), B("Figura en el registro"), B("Diferencia"), B("Nota")]);
+    for (const v of Object.values(fz.porImpuesto)) g.push([v.nombre, pesos(v.banco), pesos(v.registro), pesos(v.diferencia), v.totalCoincide ? "coincide el total del mes" : null]);
+    g.push([]);
+    g.push([B("Detalle"), null, null, null, null, null, null]);
+    g.push([B("Resultado"), B("Impuesto"), B("Fecha"), B("Importe"), B("Descripción / agente"), B("Certificado"), B("Origen")]);
+    for (const c of fz.coinciden) g.push(["Coincide", IMP_TXT[c.banco.impuesto], { fecha: c.banco.fecha }, pesos(c.banco.cents), `${c.banco.descripcion}${c.registro.agente ? ` · ${c.registro.agente}` : ""}`, c.registro.certificado || null, evid(c.banco.evidencia) || null]);
+    for (const i of fz.soloBanco) g.push(["Solo en el banco (reclamar)", IMP_TXT[i.impuesto], { fecha: i.fecha }, pesos(i.cents), i.descripcion, null, evid(i.evidencia) || null]);
+    for (const i of fz.soloRegistro) g.push(["Solo en el registro", IMP_TXT[i.impuesto], { fecha: i.fecha }, pesos(i.cents), i.agente || null, i.certificado || null, evid(i.evidencia) || null]);
+    hojas.push({ nombre: "Fiscal", filas: g, anchos: [26, 26, 12, 16, 50, 16, 24] });
+  }
+  return hojas;
 }

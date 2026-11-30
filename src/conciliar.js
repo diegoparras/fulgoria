@@ -15,6 +15,7 @@ import {
   fromExtract, resolveConfig, DEFAULTS, reconcile, arrastreSiguiente, pairKey, TIPOS_REGLA, reglaDesdeTexto, textoSugerido, classify,
   papelSaldoASaldo, papelToMarkdown, papelToCsv, asientosToCsv, papelToPdf, papelToHojas, escribirXlsx, fmtCents, fmtISO as fmtISOcrudo,
   parseCsv, parseLedgerRows, detectLedgerColumns, leerXlsx, clasificarPlanilla, leerExtractoPlanilla, leerMercadoPago,
+  leerRegistrosFiscales, conciliarFiscal, crearPlantillaFiscal, reconocerPlantillaFiscal, registrosDeArcanum, ROLES_FISCAL, IMPUESTOS,
   leerLiquidaciones, crearPlantillaLiquidacion, reconocerPlantillaLiquidacion, ROLES_LIQUIDACION, DESCUENTOS, adivinarFilaEncabezado, crearPlantillaMayor, reconocerPlantillaMayor, ROLES_MAYOR,
 } from "./core/index.js";
 
@@ -42,11 +43,14 @@ const LS_TPL_MAYOR = "fulgoria.plantillasMayor"; // plantillas de mayor por sist
 const LS_FORMATOS = "fulgoria.formatosAsientos"; // formatos de asientos aprendidos de un ejemplo
 const LS_TPL_LIQ = "fulgoria.plantillasLiquidacion"; // columnas de liquidaciones por procesadora
 const LS_REGLAS = "fulgoria.reglasClasificacion"; // reglas del estudio ("enseñar")
+const LS_TPL_FIS = "fulgoria.plantillasFiscal"; // columnas de Mis Retenciones / SIRCREB
 
 const state = {
   extracto: null,   // { name, pdf, columns, ext, check, seg, banco, error }
   mayor: null,      // { name, led, error }
   liquidaciones: [], // planillas de liquidaciones de tarjetas: { name, rows, data, error, archivo, docId }
+  fiscales: [],      // Mis Retenciones (ARCA) / SIRCREB: { name, rows, data, error, archivo, docId, plantilla }
+  fiscal: null,      // resultado de la conciliación fiscal
   otrasCuentas: [],  // modo estudio: pendientes del banco de las otras cuentas del cliente en el mes
   arrastre: [],     // pendientes del mes anterior (cargados desde JSON)
   decisiones: { manuales: [], rechazados: [], confirmados: [] },
@@ -201,6 +205,11 @@ async function cargarPlanilla(file, { tipo = null, subir = true } = {}) {
   if (t === "liquidacion") {
     const x = cargarLiquidacionPlanilla(file.name, p, { archivo: file });
     if (subir) x.docId = await estudioSubir("liquidacion", file);
+    return;
+  }
+  if (t === "fiscal") {
+    const x = cargarFiscalPlanilla(file.name, p, { archivo: file });
+    if (subir) x.docId = await estudioSubir("fiscal", file);
     return;
   }
   if (t === "mercadopago" || t === "extracto") {
@@ -363,6 +372,166 @@ function mapearLiquidacion(i) {
   enlazar();
 }
 
+// ---------------------------------------------------------------- conciliación fiscal
+// Mis Retenciones de ARCA (exportado a mano o traído con ARCANUM) y SIRCREB, contra lo que el
+// banco cobró. Se lee igual que las liquidaciones: por encabezados, o con columnas indicadas una vez.
+function plantillasFiscal() { return safeJson(lsGet(LS_TPL_FIS)) || []; }
+function guardarPlantillaFiscal(tpl, compartir = true) {
+  const todas = plantillasFiscal().filter((t) => t.nombre !== tpl.nombre);
+  todas.push(tpl);
+  lsSet(LS_TPL_FIS, JSON.stringify(todas));
+  if (compartir && est.activo && puedo("editar")) srv("PUT", "/plantillas", { tipo: "fiscal", nombre: tpl.nombre, plantilla: tpl });
+}
+const esDeArcanum = (name) => /^arca-arcanum-/i.test(name);
+function cargarFiscalPlanilla(name, p, { archivo = null, docId = null, lectura = null } = {}) {
+  const x = { name, rows: p.rows, archivo, docId, data: null, error: null, plantilla: null, arcanum: esDeArcanum(name) };
+  try {
+    const rec = lectura || reconocerPlantillaFiscal(p.rows, plantillasFiscal());
+    const origen = rec?.plantilla?.origen || (/sircreb/i.test(name) ? "sircreb" : "arca");
+    x.data = leerRegistrosFiscales(p.rows, rec ? { headerRow: rec.headerRow, map: rec.map, doc: name, origen } : { doc: name, origen });
+    x.plantilla = rec?.plantilla?.nombre || null;
+    if (!x.data.registros.length && !x.arcanum) x.error = "No encontré retenciones ni percepciones con fecha e importe en la planilla.";
+  } catch (e) { x.error = e.message; }
+  const i = state.fiscales.findIndex((y) => y.name === name);
+  if (i >= 0) state.fiscales[i] = x; else state.fiscales.push(x);
+  return x;
+}
+/** Todos los registros fiscales cargados (ids únicos entre archivos), o null si no hay ninguno. */
+function registrosFiscales() {
+  const ok = state.fiscales.filter((x) => x.data);
+  return ok.length ? ok.flatMap((x, k) => x.data.registros.map((r) => ({ ...r, id: `F${k + 1}${r.id}` }))) : null;
+}
+function quitarFiscal(i) {
+  state.fiscales.splice(i, 1);
+  if (est.activo) est.docs.fiscales = state.fiscales.map((x) => x.docId).filter(Boolean);
+  run();
+}
+/** Indicar a mano las columnas de un archivo de retenciones (queda como plantilla del estudio). */
+function mapearFiscal(i) {
+  const x = state.fiscales[i];
+  if (!x?.rows) return;
+  let hr = Math.max(0, x.rows.findIndex((r) => r.filter((c) => c && !/\d{2}/.test(c)).length >= 3));
+  const roles = Object.entries(ROLES_FISCAL);
+  const pinta = () => {
+    const enc = x.rows[hr] || [];
+    const actual = x.data?.mapeo || {};
+    const rolDe = (c) => Object.keys(actual).find((r) => actual[r] === c) || "ignorar";
+    return `<label class="c-map-f">Fila de los encabezados<input type="number" min="1" max="${x.rows.length}" id="fisFila" value="${hr + 1}" /></label>
+      <label class="c-map-f wide">Nombre<input id="fisNombre" value="${esc(x.plantilla || "")}" placeholder="p. ej. Mis Retenciones, SIRCREB Córdoba" /></label>
+      <label class="c-map-f wide">Qué es<select id="fisOrigen"><option value="arca">Mis Retenciones (ARCA)</option><option value="sircreb"${/sircreb/i.test(x.name) ? " selected" : ""}>SIRCREB (todo es Ingresos Brutos)</option></select></label>
+      <div class="c-tablero"><table><thead><tr><th>Columna</th><th>Ejemplo</th><th>Es…</th></tr></thead><tbody>${enc.map((h, c) => `<tr><td>${esc(h || `Columna ${c + 1}`)}</td><td class="muted">${esc(String(x.rows[hr + 1]?.[c] ?? "").slice(0, 24))}</td><td><select data-fisrol="${c}">${roles.map(([k, t]) => `<option value="${k}"${k === rolDe(c) ? " selected" : ""}>${esc(t)}</option>`).join("")}</select></td></tr>`).join("")}</tbody></table></div>
+      <div class="modal-acciones"><button class="btn primary" id="fisGuardar">Guardar y leer</button></div>`;
+  };
+  abrirModal("Columnas del registro de retenciones", pinta(), { ancho: true });
+  const enlazar = () => {
+    $("fisFila").addEventListener("change", () => { hr = Math.max(0, Math.min(x.rows.length - 1, Number($("fisFila").value) - 1)); $("modalBody").innerHTML = pinta(); enlazar(); });
+    $("fisGuardar").addEventListener("click", () => {
+      const map = {};
+      $("modalBody").querySelectorAll("[data-fisrol]").forEach((s) => { if (s.value !== "ignorar" && map[s.value] == null) map[s.value] = +s.dataset.fisrol; });
+      try {
+        const tpl = crearPlantillaFiscal({ nombre: $("fisNombre").value.trim() || "Retenciones", rows: x.rows, headerRow: hr, map, origen: $("fisOrigen").value });
+        guardarPlantillaFiscal(tpl);
+        cargarFiscalPlanilla(x.name, { rows: x.rows }, { archivo: x.archivo, docId: x.docId, lectura: { headerRow: hr, map, plantilla: tpl } });
+        cerrarModal(); run();
+        toast(`Columnas guardadas como "${tpl.nombre}": la próxima vez se reconoce solo.`);
+      } catch (e) { toast(e.message); }
+    });
+  };
+  enlazar();
+}
+
+/** Trae Mis Retenciones del cliente (por su CUIT) para el mes abierto, vía ARCANUM. */
+async function traerDeArcanum() {
+  if (!est.activo || !est.abierto || !est.cuenta) return toast("Abrí un cliente, una cuenta y un mes.");
+  if (!String(est.cliente?.cuit || "").replace(/\D/g, "")) {
+    // ARCA busca por CUIT: si el cliente no lo tiene cargado, se pide una vez y queda guardado.
+    return formModal(`CUIT de ${est.cliente?.nombre || "el cliente"}`, [{ k: "cuit", t: "CUIT (ARCA busca las retenciones por CUIT)", req: true, ph: "30-12345678-9" }], async (d) => {
+      const r = await srv("PATCH", `/clientes/${est.cliente.id}`, { cuit: d.cuit.trim() });
+      if (!r.ok) { toast(r.body.mensaje || "No pude guardar el CUIT."); return false; }
+      est.cliente.cuit = r.body.cuit; const c = est.clientes.find((x) => x.id === est.cliente.id); if (c) c.cuit = r.body.cuit;
+      setTimeout(traerDeArcanum, 0); return true;
+    });
+  }
+  const periodo = est.abierto.periodo, desde = `${periodo}-01`, hasta = finDeMes(desde);
+  toast("Pidiendo Mis Retenciones a ARCA vía ARCANUM…");
+  const r = await srv("POST", `/cuentas/${est.cuenta.id}/arcanum/retenciones`, { desde, hasta });
+  if (!r.ok) return toast(r.body?.mensaje || "ARCANUM no respondió.");
+  const regs = registrosDeArcanum(r.body);
+  // Se guarda como un archivo más del mes (queda la evidencia de lo que ARCA informó ese día).
+  const imp = (c) => (c / 100).toFixed(2).replace(".", ",");
+  const csv = [["Fecha", "Impuesto", "Régimen", "Tipo", "Importe retenido/percibido", "CUIT agente", "Denominación agente", "Número certificado"].join(";"),
+    ...regs.map((x) => [fmtISOcrudo(x.fecha), IMPUESTOS[x.impuesto], x.regimen, x.tipo === "retencion" ? "Retención" : "Percepción", imp(x.cents), x.agenteCuit, x.agente, x.certificado].map((v) => `"${String(v ?? "").replace(/"/g, '""')}"`).join(";"))].join("\n");
+  const nombre = `arca-arcanum-${r.body.cuit}-${periodo}.csv`;
+  const previo = state.fiscales.findIndex((x) => x.name === nombre);
+  if (previo >= 0) { state.fiscales.splice(previo, 1); est.docs.fiscales = state.fiscales.map((x) => x.docId).filter(Boolean); }
+  await cargarPlanilla(new File([csv], nombre, { type: "text/csv" }), { tipo: "fiscal" });
+  run();
+  toast(regs.length ? `ARCA informa ${regs.length === 1 ? "1 retención o percepción" : `${regs.length} retenciones y percepciones`} en ${periodo}.` : `ARCA no tiene retenciones ni percepciones informadas en ${periodo}.`);
+}
+
+function renderFiscal(rec) {
+  const el = $("fiscal");
+  if (!el) return;
+  const fz = state.fiscal;
+  const puedeArcanum = est.activo && est.arcanum && est.abierto && !soloLectura();
+  const btnArcanum = puedeArcanum ? `<button class="btn sm${fz ? " ghost" : " primary"}" data-arcanum="1">${fz?.fuentes.some(esDeArcanum) ? "Volver a traer de ARCA" : "Traer de ARCA (ARCANUM)"}</button>` : "";
+  if (!fz) {
+    // Sin registros: si el banco cobró algo fiscal, se avisa que se puede controlar.
+    const fisc = Object.entries(rec.clasificacion).filter(([id, c]) => /^(retencion_iibb|percepcion_|impuesto_25413)/.test(c.tipo) && rec.movimientos[id] && !rec.movimientos[id].arrastre);
+    if (!fisc.length) { el.innerHTML = ""; return; }
+    const total = fisc.reduce((s, [id]) => s - rec.movimientos[id].cents, 0);
+    el.innerHTML = `<details class="c-card" data-k="fiscal"><summary>${dot("amarillo")}<span class="t">Conciliación fiscal: el banco cobró ${fisc.length === 1 ? "1 retención o percepción" : `${fisc.length} retenciones y percepciones`}</span><span class="num muted">${fmtCents(total)}</span><span class="acts">${btnArcanum}</span><span class="chev">${ICON.chev}</span></summary>
+      <div class="c-card-body"><div class="c-nota">Para saber si se pueden computar, comparalas con lo que el agente informó: soltá <b>Mis Retenciones</b> (ARCA → Mis Retenciones → exportar) o el reporte de <b>SIRCREB</b>${puedeArcanum ? ", o traelas directo de ARCA con ARCANUM" : est.activo && !est.arcanum && puedo("administrar") ? ". También se pueden traer directo de ARCA si configurás ARCANUM (botón ARCANUM, arriba)" : ""}.</div></div></details>`;
+    return;
+  }
+  const filas = Object.values(fz.porImpuesto).map((v) => `<tr><td>${esc(v.nombre)}${v.totalCoincide ? ` <span class="muted">· coincide el total del mes</span>` : ""}</td><td class="num">${fmtCents(v.banco)}</td><td class="num">${fmtCents(v.registro)}</td><td class="num${v.diferencia && !v.totalCoincide ? " bad" : ""}">${fmtCents(v.diferencia)}</td></tr>`).join("");
+  const item = (i, why) => `<div class="c-item"><span class="f">${fmtISO(i.fecha)}</span><span class="d">${esc(why)}</span><span class="i">${fmtCents(i.cents)}</span></div>`;
+  const soloB = fz.soloBanco.map((i) => item(i, `${IMPUESTOS[i.impuesto]} · ${i.descripcion}`)).join("");
+  const soloR = fz.soloRegistro.map((i) => item(i, `${IMPUESTOS[i.impuesto]}${i.agente ? ` · ${i.agente}` : ""}${i.certificado ? ` · cert. ${i.certificado}` : ""}`)).join("");
+  const titulo = fz.ok ? `Conciliación fiscal: todo lo que cobró el banco figura en ARCA` : `Conciliación fiscal: ${fz.soloBanco.length ? `${plural(fz.soloBanco.length, "cobro")} sin informar` : ""}${fz.soloBanco.length && fz.soloRegistro.length ? " · " : ""}${fz.soloRegistro.length ? `${plural(fz.soloRegistro.length, "registro")} sin débito en este extracto` : ""}`;
+  el.innerHTML = `<details class="c-card" data-k="fiscal"${fz.ok ? "" : " open"}><summary>${dot(fz.ok ? "verde" : fz.soloBanco.length ? "rojo" : "amarillo")}<span class="t">${esc(titulo)}</span><span class="acts">${btnArcanum}</span><span class="chev">${ICON.chev}</span></summary>
+    <div class="c-card-body">
+      <div class="c-tablero"><table><thead><tr><th>Impuesto</th><th class="num">Cobró el banco</th><th class="num">Figura en el registro</th><th class="num">Diferencia</th></tr></thead><tbody>${filas}</tbody></table></div>
+      ${soloB ? `<div class="c-nota"><b>Cobradas por el banco y no informadas.</b> Así no se pueden computar: pedile al agente (el banco) que las informe o la constancia.</div>${soloB}` : ""}
+      ${soloR ? `<div class="c-nota"><b>Informadas y sin débito en este extracto.</b> Puede ser otra cuenta del cliente, otro período, o un error del agente.</div>${soloR}` : ""}
+      <div class="c-nota">Coinciden partida por partida: ${fz.coinciden.length}${fz.coincidenPorTotal.length ? ` · por total del mes: ${esc(fz.coincidenPorTotal.map((k) => IMPUESTOS[k]).join(", "))}` : ""}. Registros: ${esc(fz.fuentes.join(", "))}.</div>
+    </div></details>`;
+}
+
+async function abrirConfigArcanum() {
+  const r = await srv("GET", "/arcanum/config");
+  if (!r.ok) return toast(r.body.mensaje || "No pude abrir la configuración de ARCANUM.");
+  const v = r.body;
+  abrirModal("ARCANUM: Mis Retenciones de ARCA", `<p>${v.disponible ? `Conectado a <b>${esc(v.url)}</b> (${v.origen === "panel" ? "configurado acá" : "desde el .env del servidor"}).` : "Sin conectar: las retenciones se suben a mano (exportadas de ARCA o de SIRCREB)."}</p>
+    <form class="c-form" id="arcForm" autocomplete="off">
+      <label>Dirección de ARCANUM<input name="url" value="${esc(v.url)}" placeholder="https://arcanum.tu-estudio.com" required /></label>
+      <label>Clave de API de ARCANUM<input name="apiKey" type="password" autocomplete="new-password" placeholder="${v.clave ? `guardada (${esc(v.clave)}); dejala vacía para mantenerla` : "pegala acá"}" /></label>
+      <label>CUIT representante (opcional)<input name="representante" value="${esc(v.representante)}" placeholder="el del estudio, si consulta con delegación" /></label>
+      <p class="muted" style="font-size:12px;margin:0">Fulgoria solo lee: le pide a ARCANUM las retenciones y percepciones informadas para el CUIT del cliente en el mes abierto. ${v.puedeGuardarClave ? "La clave se guarda cifrada y no se vuelve a mostrar." : "<b>Para guardar una clave hace falta DOCS_CLAVE en el servidor.</b>"}</p>
+      <div id="arcRes" class="c-nota" hidden></div>
+      <div class="modal-acciones">${v.origen === "panel" ? `<button type="button" class="btn ghost" id="arcQuitar">Desconectar</button>` : ""}<button type="button" class="btn" id="arcProbar">Probar</button><button class="btn primary" type="submit">Guardar</button></div>
+    </form>`);
+  const f = $("arcForm");
+  const datos = () => ({ url: f.url.value.trim(), representante: f.representante.value.trim(), ...(f.apiKey.value ? { apiKey: f.apiKey.value } : {}) });
+  const nota = (txt, mal = false) => { const n = $("arcRes"); n.hidden = false; n.textContent = txt; n.classList.toggle("bad", mal); };
+  $("arcProbar").addEventListener("click", async () => {
+    nota("Probando…");
+    const x = await srv("POST", "/arcanum/probar", datos());
+    nota(x.ok ? `ARCANUM responde${x.body.version ? ` (versión ${x.body.version})` : ""}.` : x.body.mensaje || "No respondió.", !x.ok);
+  });
+  $("arcQuitar")?.addEventListener("click", async () => {
+    const x = await srv("DELETE", "/arcanum/config");
+    if (!x.ok) return nota(x.body.mensaje || "No pude desconectar.", true);
+    est.arcanum = x.body.disponible; cerrarModal(); toast(x.body.disponible ? "ARCANUM vuelve a tomar la configuración del .env." : "ARCANUM desconectado."); if (state.rec) renderFiscal(state.rec);
+  });
+  f.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const x = await srv("PUT", "/arcanum/config", datos());
+    if (!x.ok) return nota(x.body.mensaje || "No pude guardar.", true);
+    est.arcanum = x.body.disponible; cerrarModal(); toast("ARCANUM conectado: en cada mes aparece «Traer de ARCA»."); if (state.rec) renderFiscal(state.rec);
+  });
+}
+
 /** Cambia una planilla de lugar (extracto ⇄ mayor) cuando Fulgoria no pudo saber cuál era. */
 async function cambiarPlanilla(destino) {
   const desde = destino === "mayor" ? state.extracto : state.mayor;
@@ -371,8 +540,9 @@ async function cambiarPlanilla(destino) {
   if (est.activo) est.docs[destino === "mayor" ? "extracto" : "mayor"] = null;
   await cargarPlanilla(desde.archivo, { tipo: destino });
   if (destino === "liquidacion") { const i = state.liquidaciones.length - 1; if (state.liquidaciones[i]?.error) mapearLiquidacion(i); }
+  if (destino === "fiscal") { const i = state.fiscales.length - 1; if (state.fiscales[i]?.error) mapearFiscal(i); }
   run();
-  toast(destino === "mayor" ? "Listo: esa planilla ahora es el mayor." : "Listo: esa planilla ahora es el extracto.");
+  toast({ mayor: "Listo: esa planilla ahora es el mayor.", liquidacion: "Listo: esa planilla ahora es una liquidación de tarjetas.", fiscal: "Listo: esa planilla ahora es un registro de retenciones." }[destino] || "Listo: esa planilla ahora es el extracto.");
 }
 
 // ---------------------------------------------------------------- mapear columnas del mayor
@@ -506,6 +676,8 @@ function run() {
     otrasCuentas: est.activo ? state.otrasCuentas : [],
     cuentaPropia: est.activo && est.cuenta ? (cfg().cuentas.banco !== DEFAULTS.cuentas.banco ? cfg().cuentas.banco : est.cuenta.nombre) : null,
   });
+  const registros = registrosFiscales();
+  state.fiscal = registros ? { ...conciliarFiscal({ banco: x.data.movs, clasificacion: state.rec.clasificacion, registros, cfg: cfg(), periodo: { desde, hasta } }), fuentes: state.fiscales.filter((f) => f.data).map((f) => f.name) } : null;
   renderResult();
   renderFlujo();
   programarGuardado();
@@ -538,7 +710,7 @@ function renderDocs() {
       <div class="s">${plural(x.data.movs.length, "movimiento")} · saldo ${fmtCents(x.data.apertura)} → ${fmtCents(x.data.cierre)} · ${ok ? "lectura verificada con la regla del saldo" : `<b>la lectura no cierra</b> (diferencia ${fmtCents(Math.round(((x.check.closing ?? 0) - (x.check.computed ?? 0)) * 100))}): ${iaEstado.disponible && !soloLectura() ? "pedile a la IA que lea las columnas, o ajustalas" : "ajustá las columnas"} en el <a class="link" href="./">Extractor</a>`}${x.plantilla === "ia" ? " · columnas leídas por la IA" : x.plantilla ? " · plantilla reconocida" : ""}${x.pdf.scanned ? " · OCR" : ""}</div>${!ok && iaEstado.disponible && !soloLectura() ? `<button class="btn sm primary" data-ia="1" style="margin-top:8px">Pedirle a la IA que lea las columnas</button>` : ""}${sel}</div></div>`;
   })() : `<div class="c-doc falta">${ICON.doc}<div><div class="k">Extracto</div><div class="s">Falta el extracto: PDF, imagen, Excel o CSV del banco, o el reporte de Mercado Pago.</div></div></div>`;
   const docM = m ? (m.error
-    ? `<div class="c-doc">${dot("rojo")}<div><div class="k">Mayor</div><div class="n">${esc(m.name)}</div><div class="s">${esc(m.error)}${m.dudoso && m.archivo && !soloLectura() ? ` · <button class="lnk" data-cambiar="extracto">es el extracto</button>` : ""}${m.archivo && !soloLectura() ? ` · <button class="lnk" data-cambiar="liquidacion">es una liquidación de tarjetas</button>` : ""}</div>${m.rows ? `<button class="btn sm primary" data-mapear="1" style="margin-top:8px">Indicar columnas</button>` : ""}</div></div>`
+    ? `<div class="c-doc">${dot("rojo")}<div><div class="k">Mayor</div><div class="n">${esc(m.name)}</div><div class="s">${esc(m.error)}${m.dudoso && m.archivo && !soloLectura() ? ` · <button class="lnk" data-cambiar="extracto">es el extracto</button>` : ""}${m.archivo && !soloLectura() ? ` · <button class="lnk" data-cambiar="liquidacion">es una liquidación de tarjetas</button> · <button class="lnk" data-cambiar="fiscal">es un registro de retenciones</button>` : ""}</div>${m.rows ? `<button class="btn sm primary" data-mapear="1" style="margin-top:8px">Indicar columnas</button>` : ""}</div></div>`
     : (() => {
       const c = m.led.control;
       const est = c.ok === true ? "verde" : c.ok === false ? "rojo" : "amarillo";
@@ -557,7 +729,14 @@ function renderDocs() {
     return `<div class="c-doc">${dot(ok ? "verde" : "rojo")}<div><div class="k">Liquidaciones de tarjetas${marcas ? " · " + esc(marcas) : ""}</div><div class="n">${esc(l.name)}</div>
       <div class="s">${ls.length} ${ls.length === 1 ? "liquidación" : "liquidaciones"} · ventas ${fmtCents(suma((x) => x.bruto))} − descuentos ${fmtCents(desc)} = neto ${fmtCents(suma((x) => x.neto))} · ${ok ? "cada una verificada" : `<b>${l.data.control.filasConError.length ? `no cierran las filas ${l.data.control.filasConError.slice(0, 5).join(", ")}` : "sin bruto y neto para verificar"}</b>`}${l.plantilla ? ` · plantilla ${esc(l.plantilla)}` : ""}${acc}</div></div></div>`;
   }).join("");
-  $("docs").innerHTML = docX + docM + docL + docA;
+  const docF = state.fiscales.map((f, i) => {
+    const acc = soloLectura() ? "" : ` · <button class="lnk" data-mapfis="${i}">columnas</button> · <button class="lnk" data-quitarfis="${i}">quitar</button>`;
+    if (f.error) return `<div class="c-doc">${dot("rojo")}<div><div class="k">Retenciones y percepciones</div><div class="n">${esc(f.name)}</div><div class="s">${esc(f.error)}${acc}</div>${f.rows && !soloLectura() ? `<button class="btn sm primary" data-mapfis="${i}" style="margin-top:8px">Indicar columnas</button>` : ""}</div></div>`;
+    const rs = f.data.registros, imps = [...new Set(rs.map((r) => IMPUESTOS[r.impuesto]))].join(", ");
+    return `<div class="c-doc">${dot("verde")}<div><div class="k">Retenciones y percepciones${f.arcanum ? " · ARCA vía ARCANUM" : ""}</div><div class="n">${esc(f.name)}</div>
+      <div class="s">${plural(rs.length, "registro")} · ${fmtCents(rs.reduce((a, r) => a + r.cents, 0))}${imps ? ` · ${esc(imps)}` : ""}${f.plantilla ? ` · plantilla ${esc(f.plantilla)}` : ""}${acc}</div></div></div>`;
+  }).join("");
+  $("docs").innerHTML = docX + docM + docL + docF + docA;
   $("segSel")?.addEventListener("change", (e) => { elegirSegmento(+e.target.value); resetDecisiones(); run(); });
   $("quitarArrastre")?.addEventListener("click", () => { state.arrastre = []; run(); });
 }
@@ -571,6 +750,7 @@ function renderResult() {
   $("mesa").hidden = !sport;
   renderEstado(rec);
   renderBandeja(rec);
+  renderFiscal(rec);
   renderPapel(rec);
   if (sport) { renderMesa(rec); renderMandos(); }
 }
@@ -765,6 +945,9 @@ document.addEventListener("click", (e) => {
   if (b.id === "verReglas") return verReglas();
   if (d.mapliq != null && !soloLectura()) return mapearLiquidacion(+d.mapliq);
   if (d.quitarliq != null && !soloLectura()) return quitarLiquidacion(+d.quitarliq);
+  if (d.mapfis != null && !soloLectura()) return mapearFiscal(+d.mapfis);
+  if (d.quitarfis != null && !soloLectura()) return quitarFiscal(+d.quitarfis);
+  if (d.arcanum && !soloLectura()) return traerDeArcanum();
   if (d.ia) return pedirColumnasIA();
   if (d.conf) { const m = state.rec.matches.find((x) => x.id === d.conf); state.decisiones.confirmados.push({ banco: m.banco, libros: m.libros }); return run(); }
   if (d.rech) {
@@ -940,7 +1123,7 @@ function metaPapel() {
   const x = (u, en) => (u ? { u, en } : null);
   return {
     cliente: est.activo ? est.cliente?.nombre || "" : "", cuenta: est.activo ? est.cuenta?.nombre || "" : "",
-    estado: per ? ESTADO_TXT[per.estado] || per.estado : "", ajustes: state.rec.ajustes,
+    estado: per ? ESTADO_TXT[per.estado] || per.estado : "", ajustes: state.rec.ajustes, fiscal: state.fiscal,
     preparo: per && x(per.preparo, per.preparoEn), reviso: per && x(per.reviso, per.revisoEn), cerro: per && x(per.cerro, per.cerroEn),
   };
 }
@@ -1094,7 +1277,7 @@ setModo(state.modo);
 // =====================================================================================================
 // `abierto` = el mes cuyos datos están en pantalla ({ cuentaId, periodo }). Todo guardado va a ESE mes,
 // nunca al que esté eligiendo el usuario en ese momento; `gen` descarta aperturas que quedaron viejas.
-const est = { activo: false, usuario: null, clientes: [], cuentas: [], cliente: null, cuenta: null, periodo: null, per: null, anterior: null, docs: { extracto: null, mayor: null, liquidaciones: [] }, ultimo: "", timer: 0, abierto: null, gen: 0, pedidos: [] };
+const est = { activo: false, usuario: null, clientes: [], cuentas: [], cliente: null, cuenta: null, periodo: null, per: null, anterior: null, docs: { extracto: null, mayor: null, liquidaciones: [], fiscales: [] }, ultimo: "", timer: 0, abierto: null, gen: 0, pedidos: [], arcanum: false };
 const puedo = (permiso) => !est.activo || (est.permisos || []).includes(permiso);
 // Solo lectura: mes cerrado, o un rol que no puede modificar (lector).
 const soloLectura = () => est.activo && (est.per?.estado === "cerrado" || !puedo("editar"));
@@ -1121,7 +1304,8 @@ async function iniciarEstudio() {
   $("cartera").hidden = false;
   $("nuevoCliente").hidden = $("nuevaCuenta").hidden = !puedo("editar");
   if (r.body.modoUsuarios === "local" && puedo("administrar")) $("verUsuarios").hidden = false;
-  if (puedo("administrar")) $("verIA").hidden = false;
+  if (puedo("administrar")) $("verIA").hidden = $("verArcanum").hidden = false;
+  srv("GET", "/arcanum/estado").then((x) => { est.arcanum = !!(x.ok && x.body.disponible); if (state.rec) renderFiscal(state.rec); });
   $("sesion").textContent = r.body.modoUsuarios === "sin_login" ? "" : `${est.usuario} · ${est.rol}`;
   $("selMes").value = new Date().toISOString().slice(0, 7);
   est.periodo = $("selMes").value;
@@ -1146,6 +1330,7 @@ async function sincronizarPlantillas() {
   for (const p of r.body.filter((x) => x.tipo === "mayor")) guardarPlantillaMayor(p.plantilla, false);
   for (const p of r.body.filter((x) => x.tipo === "asientos")) guardarFormatoAsientos(p.plantilla, false);
   for (const p of r.body.filter((x) => x.tipo === "liquidacion")) guardarPlantillaLiquidacion(p.plantilla, false);
+  for (const p of r.body.filter((x) => x.tipo === "fiscal")) guardarPlantillaFiscal(p.plantilla, false);
   // Las reglas del estudio son las del servidor (si alguien borró una, se borra acá también).
   lsSet(LS_REGLAS, JSON.stringify(r.body.filter((x) => x.tipo === "regla").map((x) => x.plantilla)));
 }
@@ -1172,7 +1357,7 @@ async function elegirCliente(id, cuentaId) {
 async function elegirCuenta(id) {
   est.cuenta = est.cuentas.find((c) => c.id === id) || null;
   if (est.cuenta) await abrirPeriodo();
-  else { est.gen++; est.abierto = null; est.per = null; est.docs = { extracto: null, mayor: null, liquidaciones: [] }; renderFlujo(); }
+  else { est.gen++; est.abierto = null; est.per = null; est.docs = { extracto: null, mayor: null, liquidaciones: [], fiscales: [] }; renderFlujo(); }
 }
 
 /** Abre un mes: baja sus documentos, sus decisiones y los pendientes del mes anterior, y concilia. */
@@ -1187,8 +1372,8 @@ async function abrirPeriodo() {
   if (!r.ok) { setGuardado(r.body.mensaje || "No se pudo abrir el mes", true); return; }
   const per = r.body.periodo;
   est.per = per; est.anterior = r.body.anterior;
-  est.docs = { extracto: per?.extractoDoc || null, mayor: per?.mayorDoc || null, liquidaciones: [...(per?.liquidacionesDocs || [])] };
-  state.extracto = null; state.mayor = null; state.liquidaciones = []; state.cierre = null; resetDecisiones();
+  est.docs = { extracto: per?.extractoDoc || null, mayor: per?.mayorDoc || null, liquidaciones: [...(per?.liquidacionesDocs || [])], fiscales: [...(per?.fiscalesDocs || [])] };
+  state.extracto = null; state.mayor = null; state.liquidaciones = []; state.fiscales = []; state.cierre = null; resetDecisiones();
   state.mandos = structuredClone(est.cuenta.mandos || {});
   // Arrastre automático: lo que quedó pendiente el mes anterior.
   state.arrastre = (r.body.anterior?.pendientes || []).map((m) => ({ ...m }));
@@ -1202,6 +1387,7 @@ async function abrirPeriodo() {
     }
     if (per?.mayorDoc) { const d = await bajarDocumento(per.mayorDoc); const p = await filasDePlanilla(d.nombre, d.blob); cargarMayorFilas(d.nombre, p.rows, { xlsx: p.xlsx }); }
     for (const id of per?.liquidacionesDocs || []) { const d = await bajarDocumento(id); cargarLiquidacionPlanilla(d.nombre, await filasDePlanilla(d.nombre, d.blob), { docId: id }); }
+    for (const id of per?.fiscalesDocs || []) { const d = await bajarDocumento(id); cargarFiscalPlanilla(d.nombre, await filasDePlanilla(d.nombre, d.blob), { docId: id }); }
   } catch (e) { toast("No pude abrir los documentos guardados: " + e.message); }
   if (gen !== est.gen) return;
   if (per?.decisiones) state.decisiones = { manuales: [], rechazados: [], confirmados: [], ...per.decisiones };
@@ -1228,6 +1414,7 @@ async function estudioSubir(tipo, file) {
   const r = await srv("POST", "/documentos", file, { "x-tipo": tipo, "x-nombre": encodeURIComponent(file.name), "content-type": file.type || (/\.xlsx$/i.test(file.name) ? "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" : /\.(csv|txt)$/i.test(file.name) ? "text/csv" : "application/octet-stream") });
   if (!r.ok) { setGuardado(r.body.mensaje || "No se pudo subir el documento", true); return; }
   if (tipo === "liquidacion") { est.docs.liquidaciones = [...new Set([...(est.docs.liquidaciones || []), r.body.id])]; return r.body.id; }
+  if (tipo === "fiscal") { est.docs.fiscales = [...new Set([...(est.docs.fiscales || []), r.body.id])]; return r.body.id; }
   est.docs[tipo] = r.body.id;
   return r.body.id;
 }
@@ -1236,11 +1423,11 @@ async function estudioSubir(tipo, file) {
 function cuerpoGuardado() {
   const rec = state.rec;
   if (!rec || !est.abierto || !est.docs.extracto || !est.docs.mayor) return null;
-  const aceptados = rec.pendientes.filter((p) => ["ajuste_bancario", "liquidacion_tarjeta"].includes(p.tipo)).map((p) => p.id);
+  const aceptados = rec.pendientes.filter((p) => ["ajuste_bancario", "liquidacion_tarjeta", "transferencia_propia"].includes(p.tipo)).map((p) => p.id);
   // Ids de los pendientes con el mes de origen, para que no choquen al arrastrarse varios meses.
   const pendientes = arrastreSiguiente(rec, aceptados).map((m) => ({ ...m, id: String(m.id).includes(":") ? m.id : `${est.abierto.periodo}:${m.id}` }));
   return {
-    extractoDoc: est.docs.extracto, mayorDoc: est.docs.mayor, liquidacionesDocs: est.docs.liquidaciones || [], segmento: state.extracto?.seg || 0,
+    extractoDoc: est.docs.extracto, mayorDoc: est.docs.mayor, liquidacionesDocs: est.docs.liquidaciones || [], fiscalesDocs: est.docs.fiscales || [], segmento: state.extracto?.seg || 0,
     // Las reglas del estudio que tocaron este mes van con las decisiones: si cambian (una regla nueva o
     // editada), el servidor devuelve a borrador un mes ya preparado o revisado, para revisarlo de nuevo.
     decisiones: { ...state.decisiones, reglas: reglasAplicadas(rec) },
@@ -1441,6 +1628,7 @@ async function abrirConfigIA() {
 }
 async function refrescarIA() { iaEstado.disponible = false; await iniciarIA(); if (state.extracto) renderDocs(); }
 $("verIA").addEventListener("click", abrirConfigIA);
+$("verArcanum").addEventListener("click", abrirConfigArcanum);
 
 // ---------------- mandos por cuenta
 function guardarMandosCuenta() {

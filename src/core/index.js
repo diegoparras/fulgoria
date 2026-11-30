@@ -18,3 +18,4 @@ export { escribirXlsx } from "./xlsx-escribir.js";
 export { leerLiquidaciones, detectarColumnasLiquidacion, crearPlantillaLiquidacion, reconocerPlantillaLiquidacion, asientoLiquidacion, marcaDe, DESCUENTOS, ROLES_LIQUIDACION } from "./tarjetas.js";
 export { papelToPdf, papelToHojas } from "./papel-pdf.js";
 export { crearPdf, anchoTexto, renglones } from "./pdf.js";
+export { leerRegistrosFiscales, detectarColumnasFiscal, conciliarFiscal, impuestoDe, IMPUESTOS, ROLES_FISCAL, crearPlantillaFiscal, reconocerPlantillaFiscal, registrosDeArcanum } from "./fiscal.js";

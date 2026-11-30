@@ -378,3 +378,52 @@ test("al abrir un mes vienen los pendientes del banco de las otras cuentas del c
   assert.deepEqual(v.otrasCuentas[0].pendientes, [{ id: "2026-06:B4", fecha: "2026-06-12", cents: -8000000, descripcion: "Retiro a cuenta bancaria" }]); // solo el lado banco
   assert.equal(v.otrasCuentas[0].nombre, "Mercado Pago");
 });
+
+test("ARCANUM: el admin lo configura (clave cifrada que no vuelve) y trae Mis Retenciones del CUIT del cliente", async () => {
+  const { createServer } = await import("node:http");
+  const vistos = [];
+  const falso = createServer((req, res) => {
+    vistos.push({ url: req.url, key: req.headers["x-api-key"] });
+    res.setHeader("content-type", "application/json");
+    if (req.url === "/api/health") return res.end(JSON.stringify({ ok: true, version: "9.9.9" }));
+    if (req.headers["x-api-key"] !== "clave-arcanum-1234") { res.statusCode = 401; return res.end("{}"); }
+    if (req.url.startsWith("/api/mis-retenciones/30712345671?")) return res.end(JSON.stringify({ retenciones: [{ fecha: "2026-06-05", impuesto: "IVA", regimen: "Percepción IVA", importe: 1500, cuitAgente: "30500010912" }] }));
+    res.statusCode = 404; res.end("{}");
+  }).listen(0);
+  const url = `http://127.0.0.1:${falso.address().port}`;
+  try {
+    assert.equal((await api("GET", "/arcanum/estado")).body.disponible, false);
+    assert.equal((await api("PUT", "/arcanum/config", { url, representante: "20-11111111-1" })).status, 400); // CUIT inválido
+    const pr = await api("POST", "/arcanum/probar", { url, apiKey: "clave-arcanum-1234" });
+    assert.equal(pr.body.version, "9.9.9");
+    const g = await api("PUT", "/arcanum/config", { url, representante: "", apiKey: "clave-arcanum-1234" });
+    assert.equal(g.status, 200);
+    assert.equal(g.body.clave, "…1234");
+    assert.ok(!JSON.stringify(g.body).includes("clave-arcanum-1234"));
+    assert.equal((await api("GET", "/arcanum/estado")).body.disponible, true);
+    // Cliente sin CUIT → mensaje claro; con CUIT → las retenciones.
+    const cl = (await api("POST", "/clientes", { nombre: "Fiscal SA" })).body;
+    const cu = (await api("POST", `/clientes/${cl.id}/cuentas`, { nombre: "Banco" })).body;
+    const sin = await api("POST", `/cuentas/${cu.id}/arcanum/retenciones`, { desde: "2026-06-01", hasta: "2026-06-30" });
+    assert.equal(sin.status, 400);
+    assert.match(sin.body.mensaje, /CUIT/);
+    await api("PATCH", `/clientes/${cl.id}`, { cuit: "30-71234567-1" });
+    const r = await api("POST", `/cuentas/${cu.id}/arcanum/retenciones`, { desde: "2026-06-01", hasta: "2026-06-30" });
+    assert.equal(r.status, 200, JSON.stringify(r.body));
+    assert.equal(r.body.retenciones.length, 1);
+    assert.ok(vistos.some((v) => v.url === "/api/mis-retenciones/30712345671?desde=2026-06-01&hasta=2026-06-30" && v.key === "clave-arcanum-1234"));
+    // Una versión de ARCANUM sin el endpoint: se dice qué hacer.
+    await api("PATCH", `/clientes/${cl.id}`, { cuit: "20-12345678-6" });
+    const no = await api("POST", `/cuentas/${cu.id}/arcanum/retenciones`, { desde: "2026-06-01", hasta: "2026-06-30" });
+    assert.equal(no.status, 404);
+    assert.match(no.body.mensaje, /exportá el archivo/);
+    // Documentos y plantillas fiscales
+    const doc = await api("POST", "/documentos", Buffer.from("Fecha;Importe;Impuesto\n"), { "x-tipo": "fiscal", "content-type": "text/csv" });
+    assert.equal(doc.status, 201);
+    const per = await api("PUT", `/cuentas/${cu.id}/periodos/2026-06`, { fiscalesDocs: [doc.body.id] });
+    assert.deepEqual(per.body.fiscalesDocs, [doc.body.id]);
+    assert.equal((await api("PUT", "/plantillas", { tipo: "fiscal", nombre: "X", plantilla: { mapeo: {} } })).status, 400);
+    assert.equal((await api("PUT", "/plantillas", { tipo: "fiscal", nombre: "X", plantilla: { fulgoria_plantilla_fiscal: 1, mapeo: { fecha: "Fecha", importe: "Importe" } } })).status, 200);
+    await api("DELETE", "/arcanum/config");
+  } finally { falso.closeAllConnections(); falso.close(); }
+});
