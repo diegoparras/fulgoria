@@ -363,3 +363,135 @@ test("reglas del estudio compartidas: solo se aceptan con forma de regla", async
   assert.deepEqual(lista.map((x) => x.plantilla.cuenta), ["5.2.10 Seguros"]);
   assert.equal((await api("DELETE", `/plantillas/${lista[0].id}`)).status, 204);
 });
+
+test("al abrir un mes vienen los pendientes del banco de las otras cuentas del cliente (transferencias propias)", async () => {
+  const cli = (await api("POST", "/clientes", { nombre: "Cliente con dos cuentas" })).body;
+  const a = (await api("POST", `/clientes/${cli.id}/cuentas`, { nombre: "Banco Río cuenta corriente" })).body;
+  const b = (await api("POST", `/clientes/${cli.id}/cuentas`, { nombre: "Mercado Pago" })).body;
+  const otro = (await api("POST", "/clientes", { nombre: "Otro cliente" })).body;
+  const c = (await api("POST", `/clientes/${otro.id}/cuentas`, { nombre: "Ajena" })).body;
+  const pend = [{ id: "2026-06:B4", lado: "banco", fecha: "2026-06-12", cents: -8000000, descripcion: "Retiro a cuenta bancaria", periodo: "2026-06" }, { id: "2026-06:L1", lado: "libros", fecha: "2026-06-30", cents: 100, descripcion: "x", periodo: "2026-06" }];
+  assert.equal((await api("PUT", `/cuentas/${b.id}/periodos/2026-06`, { pendientes: pend })).status, 200);
+  assert.equal((await api("PUT", `/cuentas/${c.id}/periodos/2026-06`, { pendientes: pend })).status, 200);
+  const v = (await api("GET", `/cuentas/${a.id}/periodos/2026-06`)).body;
+  assert.equal(v.otrasCuentas.length, 1); // solo las del mismo cliente
+  assert.deepEqual(v.otrasCuentas[0].pendientes, [{ id: "2026-06:B4", fecha: "2026-06-12", cents: -8000000, descripcion: "Retiro a cuenta bancaria" }]); // solo el lado banco
+  assert.equal(v.otrasCuentas[0].nombre, "Mercado Pago");
+});
+
+test("ARCANUM: el admin lo configura (clave cifrada que no vuelve) y trae Mis Retenciones del CUIT del cliente", async () => {
+  const { createServer } = await import("node:http");
+  const vistos = [];
+  const falso = createServer((req, res) => {
+    vistos.push({ url: req.url, key: req.headers["x-api-key"] });
+    res.setHeader("content-type", "application/json");
+    if (req.url === "/api/health") return res.end(JSON.stringify({ ok: true, version: "9.9.9" }));
+    if (req.headers["x-api-key"] !== "clave-arcanum-1234") { res.statusCode = 401; return res.end("{}"); }
+    if (req.url.startsWith("/api/mis-retenciones/30712345671?")) return res.end(JSON.stringify({ ok: true, retenciones: [{ fecha: "2026-06-05", impuesto: "767 - SICORE - IVA", regimen: "Percepción IVA", importe: 1500, cuitAgente: "30314159264" }], cobertura: { cubre: req.url.includes("2026-06-01"), faltan: [{ desde: "2026-07-01", hasta: "2026-07-31" }], enCurso: null, ultimaCorrida: { corrida: 4, estado: "error", error: "paso 13: timeout" }, credencial: true, extra: "<script>" } }));
+    if (req.method === "POST" && req.url === "/api/mis-retenciones/30712345671/sincronizar") { res.statusCode = 202; return res.end(JSON.stringify({ ok: true, corrida: { id: 12 } })); }
+    res.statusCode = 404; res.end("{}");
+  }).listen(0);
+  const url = `http://127.0.0.1:${falso.address().port}`;
+  try {
+    assert.equal((await api("GET", "/arcanum/estado")).body.disponible, false);
+    assert.equal((await api("PUT", "/arcanum/config", { url: "ftp://x", apiKey: "k" })).status, 400); // dirección inválida
+    const pr = await api("POST", "/arcanum/probar", { url, apiKey: "clave-arcanum-1234" });
+    assert.equal(pr.body.version, "9.9.9");
+    const g = await api("PUT", "/arcanum/config", { url, representante: "", apiKey: "clave-arcanum-1234" });
+    assert.equal(g.status, 200);
+    assert.equal(g.body.clave, "…1234");
+    assert.ok(!JSON.stringify(g.body).includes("clave-arcanum-1234"));
+    assert.equal((await api("GET", "/arcanum/estado")).body.disponible, true);
+    // Cliente sin CUIT → mensaje claro; con CUIT → las retenciones.
+    const cl = (await api("POST", "/clientes", { nombre: "Fiscal SA" })).body;
+    const cu = (await api("POST", `/clientes/${cl.id}/cuentas`, { nombre: "Banco" })).body;
+    const sinCuit = await api("POST", `/cuentas/${cu.id}/arcanum/retenciones`, { desde: "2026-06-01", hasta: "2026-06-30" });
+    assert.equal(sinCuit.status, 400);
+    assert.match(sinCuit.body.mensaje, /CUIT/);
+    await api("PATCH", `/clientes/${cl.id}`, { cuit: "30-71234567-1" });
+    const r = await api("POST", `/cuentas/${cu.id}/arcanum/retenciones`, { desde: "2026-06-01", hasta: "2026-06-30" });
+    assert.equal(r.status, 200, JSON.stringify(r.body));
+    assert.equal(r.body.retenciones.length, 1);
+    assert.equal(r.body.cobertura.cubre, true);
+    assert.ok(!("extra" in r.body.cobertura)); // solo lo que la pantalla usa
+    assert.ok(vistos.some((v) => v.url === "/api/mis-retenciones/30712345671?desde=2026-06-01&hasta=2026-06-30" && v.key === "clave-arcanum-1234"));
+    // Un mes que ARCANUM no bajó: lo dice, con la última corrida, y se le puede pedir que lo baje.
+    const jul = await api("POST", `/cuentas/${cu.id}/arcanum/retenciones`, { desde: "2026-07-01", hasta: "2026-07-31" });
+    assert.equal(jul.body.cobertura.cubre, false);
+    assert.deepEqual(jul.body.cobertura.ultimaCorrida, { corrida: 4, estado: "error", error: "paso 13: timeout" });
+    const sin = await api("POST", `/cuentas/${cu.id}/arcanum/sincronizar`, { desde: "2026-07-01", hasta: "2026-07-31" });
+    assert.equal(sin.status, 200, JSON.stringify(sin.body));
+    assert.equal(sin.body.corrida, 12);
+    // Una versión de ARCANUM sin el endpoint: se dice qué hacer.
+    await api("PATCH", `/clientes/${cl.id}`, { cuit: "20-12345678-6" });
+    const no = await api("POST", `/cuentas/${cu.id}/arcanum/retenciones`, { desde: "2026-06-01", hasta: "2026-06-30" });
+    assert.equal(no.status, 404);
+    assert.match(no.body.mensaje, /exportá el archivo/);
+    // Documentos y plantillas fiscales
+    const doc = await api("POST", "/documentos", Buffer.from("Fecha;Importe;Impuesto\n"), { "x-tipo": "fiscal", "content-type": "text/csv" });
+    assert.equal(doc.status, 201);
+    const per = await api("PUT", `/cuentas/${cu.id}/periodos/2026-06`, { fiscalesDocs: [doc.body.id] });
+    assert.deepEqual(per.body.fiscalesDocs, [doc.body.id]);
+    assert.equal((await api("PUT", "/plantillas", { tipo: "fiscal", nombre: "X", plantilla: { mapeo: {} } })).status, 400);
+    assert.equal((await api("PUT", "/plantillas", { tipo: "fiscal", nombre: "X", plantilla: { fulgoria_plantilla_fiscal: 1, mapeo: { fecha: "Fecha", importe: "Importe" } } })).status, 200);
+    await api("DELETE", "/arcanum/config");
+  } finally { falso.closeAllConnections(); falso.close(); }
+});
+
+test("alertas de la cartera: diferencia, por revisar, sin cerrar, fiscal, pendientes viejos y respuesta del cliente", async () => {
+  const cl = (await api("POST", "/clientes", { nombre: "Alertas SA" })).body;
+  const cu = (await api("POST", `/clientes/${cl.id}/cuentas`, { nombre: "Cuenta alertas" })).body;
+  const mio = async () => (await api("GET", "/alertas")).body.alertas.filter((a) => a.cuentaId === cu.id);
+  assert.deepEqual(await mio(), []);
+  const v1 = await api("PUT", `/cuentas/${cu.id}/periodos/2026-01`, {
+    resumen: { estado: "rojo", diferenciaNoExplicada: 12345, fiscal: { soloBanco: 2, soloBancoCents: 2000 } },
+    pendientes: [{ id: "2026-01:B1", fecha: "2025-09-01", cents: -5000, descripcion: "CHEQUE 123" }],
+  });
+  const a = await mio();
+  const tipos = a.map((x) => x.tipo).sort();
+  assert.deepEqual(tipos, ["diferencia", "fiscal", "pendientes_viejos", "sin_cerrar"]);
+  assert.equal(a[0].nivel, "rojo"); // lo rojo primero
+  assert.equal(a.find((x) => x.tipo === "diferencia").cents, 12345);
+  assert.equal(a.find((x) => x.tipo === "diferencia").cliente, "Alertas SA");
+  // El cliente responde un pedido: aparece hasta que alguien vuelve a trabajar el mes.
+  const pd = (await api("POST", `/cuentas/${cu.id}/periodos/2026-01/pedidos`, { items: [{ clave: "k1", fecha: "2026-01-10", cents: -5000, descripcion: "CHEQUE 123" }] })).body;
+  const rr = await fetch(BASE.replace("/api/v1", "") + `/api/publico/pedidos/${pd.url.split("/").pop()}`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ respuestas: { k1: "Pago a proveedor" } }) });
+  assert.equal(rr.status, 200, JSON.stringify(pd));
+  assert.ok((await mio()).some((x) => x.tipo === "respuesta_cliente"));
+  const v2 = await api("PUT", `/cuentas/${cu.id}/periodos/2026-01`, { version: v1.body.version, resumen: { estado: "verde", diferenciaNoExplicada: 0 }, pendientes: [] });
+  assert.equal(v2.status, 200);
+  assert.deepEqual((await mio()).map((x) => x.tipo), ["sin_cerrar"]);
+});
+
+test("webhook de alertas configurable desde la pantalla: solo admin, secreto cifrado que no vuelve, probar", async () => {
+  const { createServer } = await import("node:http");
+  const { createHmac } = await import("node:crypto");
+  const llegaron = [];
+  const hook = createServer((req, res) => { let b = ""; req.on("data", (d) => (b += d)); req.on("end", () => { llegaron.push({ b, firma: req.headers["x-fulgoria-firma"] }); res.end("ok"); }); }).listen(0);
+  const url = `http://127.0.0.1:${hook.address().port}/webhook/fulgoria`;
+  try {
+    const v0 = (await api("GET", "/avisos/config")).body;
+    assert.equal(v0.activo, false);
+    assert.equal((await api("PUT", "/avisos/config", { url: "ftp://x" })).status, 400);
+    const pr = await api("POST", "/avisos/probar", { url, secreto: "clave-n8n-9876" });
+    assert.equal(pr.status, 200, JSON.stringify(pr.body));
+    assert.equal(pr.body.firmado, true);
+    assert.equal(JSON.parse(llegaron[0].b).evento, "prueba");
+    assert.equal(llegaron[0].firma, "sha256=" + createHmac("sha256", "clave-n8n-9876").update(llegaron[0].b).digest("hex"));
+    const g = await api("PUT", "/avisos/config", { url, secreto: "clave-n8n-9876", eventos: ["alerta.nueva", "mes.estado"] });
+    assert.equal(g.status, 200);
+    assert.equal(g.body.activo, true);
+    assert.equal(g.body.secreto, "…9876");
+    assert.ok(!JSON.stringify(g.body).includes("clave-n8n-9876"));
+    assert.equal((await api("GET", "/alertas")).body.webhook, true);
+    // Guardar de nuevo sin secreto conserva el guardado; probar sin datos usa lo guardado.
+    await api("PUT", "/avisos/config", { url, eventos: ["mes.estado"] });
+    const pr2 = await api("POST", "/avisos/probar", {});
+    assert.equal(pr2.body.firmado, true);
+    // URL vacía = apagado desde la pantalla (aunque hubiera .env).
+    const off = await api("PUT", "/avisos/config", { url: "" });
+    assert.equal(off.body.activo, false);
+    assert.equal(off.body.origen, "panel");
+    await api("DELETE", "/avisos/config");
+  } finally { hook.closeAllConnections(); hook.close(); }
+});

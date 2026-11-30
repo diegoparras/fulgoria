@@ -5,11 +5,12 @@
 // el MISMO formato. El formato guarda FORMA, nunca datos: los valores del ejemplo no se guardan
 // (salvo los que son iguales en todas las filas, como un "circuito" o una sucursal: van fijos).
 import { leerXlsx } from "./xlsx.js";
-import { escribirXlsx } from "./xlsx-escribir.js";
+import { escribirXlsx, zipArchivos } from "./xlsx-escribir.js";
+import { leerEjemploXml, generarXml, fijosDelMolde } from "./formato-xml.js";
 import { normText } from "./text.js";
 
 export const ROLES_ASIENTO = {
-  fecha: "Fecha", asiento: "Número de asiento", cuenta: "Cuenta", debe: "Debe", haber: "Haber",
+  fecha: "Fecha", asiento: "Número de asiento", renglon: "Número de renglón (1, 2, 3… en cada asiento)", cuenta: "Cuenta", debe: "Debe", haber: "Haber",
   importe: "Importe (con D/H en otra columna)", importeConSigno: "Importe con signo (negativo = Haber)", importeDH: "Importe con D/H pegado (1980.00D)", signo: "Debe/Haber (D/H)",
   concepto: "Concepto del asiento", detalle: "Detalle de la línea", fijo: "Valor fijo", vacio: "Vacía",
 };
@@ -19,6 +20,7 @@ const TITULOS = [
   ["fecha", /^(FECHA|FEC|F)( (DEL )?(ASIENTO|CONTABLE|EMISION|OPERACION|MOVIMIENTO|IMPUTACION))?$/],
   ["asiento", /^((NRO|NUM|NUMERO|N|NO)( DE)? )?ASIENTO( NRO| NUMERO| N)?$|^(NRO|NUMERO|NUM) ASTO$|^ASTO$/],
   ["cuenta", /^((COD|CODIGO|NRO|NUMERO|NUM)( DE)? )?(CUENTA|CTA)( CONTABLE| COD| CODIGO)?$|^IMPUTACION$|^CODIGO$/],
+  ["renglon", /^(RENGLON|RENG|NRO RENGLON|NRO LINEA|NUMERO LINEA|ITEM|ORDEN|SECUENCIA|SEC)$/],
   ["debe", /^(DEBE|DEBITOS?|DEB|IMPORTE DEBE|MONTO DEBE)$/],
   ["haber", /^(HABER|CREDITOS?|CRED|IMPORTE HABER|MONTO HABER)$/],
   ["signo", /^(D H|DH|SIGNO|DEBE HABER|TIPO MOV(IMIENTO)?|D C|DC)$/],
@@ -74,6 +76,7 @@ export async function leerEjemplo(nombre, bytes) {
   }
   if (ext === "xls") throw new Error("Ese es el formato viejo de Excel (.xls): abrilo y guardalo como .xlsx, o exportá el ejemplo como CSV o TXT.");
   const { texto, codificacion, bom } = decodificar(bytes);
+  if (ext === "xml" || /^\s*<(\?xml|[A-Za-z_])/.test(texto)) return leerEjemploXml(texto, { ext: ext === "txt" ? "xml" : ext, codificacion, bom });
   const eol = /\r\n/.test(texto) ? "\r\n" : "\n";
   const finalNL = /\r?\n$/.test(texto);
   const lineas = texto.replace(/\r?\n$/, "").split(/\r?\n/);
@@ -103,6 +106,56 @@ export async function leerEjemplo(nombre, bytes) {
     return trozos.every((t) => t.length === a.fin - a.desde && !/\s$/.test(t)) && trozos.some((t) => /^\s/.test(t)) ? "der" : "izq";
   });
   return { archivo: { ...base, tipo: "fijo", anchos: anchos.map((a, i) => ({ ancho: a.hasta - a.desde, alinear: alinear[i], contenido: a.fin - a.desde, ultima: i === anchos.length - 1 })) }, rows, tipos: null, vacias };
+}
+
+/**
+ * Dos archivos de ejemplo (cabeceras y movimientos, como piden algunos sistemas): se reconoce cuál es
+ * cuál, por qué columna se unen (el número de asiento) y se arma una sola tabla con una fila de
+ * cabecera seguida de sus movimientos, para aprender el formato como si fuera un archivo.
+ * @param {Array<{ nombre: string, bytes: Uint8Array }>} archivos
+ */
+export async function leerEjemplos(archivos) {
+  if (archivos.length === 1) return leerEjemplo(archivos[0].nombre, archivos[0].bytes);
+  if (archivos.length !== 2) throw new Error("Subí un archivo de ejemplo, o dos si tu sistema separa cabeceras y movimientos.");
+  const ejs = [];
+  for (const a of archivos) {
+    const ej = await leerEjemplo(a.nombre, a.bytes);
+    if (ej.archivo.tipo === "xml") throw new Error("Con dos archivos, los dos tienen que ser planillas o texto (no XML).");
+    const llenas = ej.rows.filter((r) => r.some((c) => String(c ?? "").trim()));
+    const titulos = llenas.length > 1 && llenas[0].filter(Boolean).every((c) => !/\d{2}/.test(c)) ? llenas[0] : null;
+    ejs.push({ ej, nombre: a.nombre, titulos, datos: titulos ? llenas.slice(1) : llenas, ancho: Math.max(...llenas.map((r) => r.length)) });
+  }
+  const v = (r, c) => String(r[c] ?? "").trim();
+  const conImporte = (x) => x.datos.some((r) => r.some((c) => /^-?\(?\d[\d.,]*[.,]\d{2}\)?[DH]?$/i.test(String(c ?? "").trim())));
+  // Cabeceras: un valor distinto por fila en la columna de unión, y todos los de los movimientos están ahí.
+  let union = null;
+  for (const [h, l] of [[0, 1], [1, 0]]) {
+    const H = ejs[h], L = ejs[l];
+    if (!conImporte(L)) continue;
+    for (let hc = 0; hc < H.ancho && !union; hc++) {
+      const vh = H.datos.map((r) => v(r, hc));
+      if (vh.some((x) => !x) || new Set(vh).size !== vh.length) continue;
+      for (let lc = 0; lc < L.ancho; lc++) {
+        const vl = L.datos.map((r) => v(r, lc));
+        if (vl.every((x) => vh.includes(x)) && new Set(vl).size < vl.length) { union = { h, l, hc, lc }; break; }
+      }
+    }
+    if (union) break;
+  }
+  if (!union) throw new Error("No encontré cómo se unen los dos archivos: tiene que haber una columna (el número de asiento) con el mismo valor en la cabecera y en sus movimientos.");
+  const H = ejs[union.h], L = ejs[union.l];
+  const rows = [], tipos = H.ej.tipos || L.ej.tipos ? [] : null;
+  if (H.titulos || L.titulos) rows.push([...Array.from({ length: H.ancho }, (_, i) => H.titulos?.[i] ?? ""), ...Array.from({ length: L.ancho }, (_, i) => L.titulos?.[i] ?? "")]);
+  for (const r of H.datos) {
+    rows.push([...Array.from({ length: H.ancho }, (_, i) => r[i] ?? ""), ...Array(L.ancho).fill("")]);
+    for (const m of L.datos.filter((x) => v(x, union.lc) === v(r, union.hc))) rows.push([...Array(H.ancho).fill(""), ...Array.from({ length: L.ancho }, (_, i) => m[i] ?? "")]);
+  }
+  if (tipos) for (const r of rows) tipos.push(r.map(() => ""));
+  const parte = (x, papel) => ({ ...x.ej.archivo, nombre: x.nombre, papel, titulos: !!x.titulos, ancho: x.ancho, separadorEnBlanco: false });
+  return {
+    archivo: { tipo: "dos", partes: [parte(H, "cabeceras"), parte(L, "movimientos")], corte: H.ancho, union: [union.hc, H.ancho + union.lc] },
+    rows, tipos, vacias: [],
+  };
 }
 
 // ---------------------------------------------------------------- reconocer valores
@@ -217,6 +270,7 @@ export function aprenderFormato(ej, { nombre = "Mi sistema" } = {}) {
       else if (llenos.every(esNumero) && llenos.some((x) => /[.,]\d{1,2}$/.test(x) || /-/.test(x)) || (tc && tc.every((x) => x === "numero") && llenos.some((x) => /\.\d/.test(x)))) info.rol = "monto";
       else if (unico) info.rol = "fijo";
       else if (llenos.every((x) => /^\d{1,8}$/.test(x)) && corridas(vals)) info.rol = "asiento";
+      else if (esRenglon(llenos)) info.rol = "renglon";
       else if (llenos.every((x) => /^\d[\d.\-]*\d$|^\d$/.test(x))) info.rol = "cuenta";
       else info.rol = "texto";
     }
@@ -278,7 +332,35 @@ export function aprenderFormato(ej, { nombre = "Mi sistema" } = {}) {
     asiento: aprenderNumeracion(iA >= 0 ? col(iA) : [], iF >= 0 ? col(iF) : []),
     cuenta: aprenderCuenta(iC >= 0 ? col(iC).filter(Boolean) : []),
   };
-  return formato;
+  return ajustarSegunArchivo(formato, ej, { col, aprenderCuenta });
+}
+
+// XML y dos archivos: cada columna sabe si es del asiento o de la línea (por dónde estaba en el
+// ejemplo), y el número de asiento se reconoce por estar en la cabecera (o en las dos partes).
+function ajustarSegunArchivo(f, ej) {
+  const a = ej.archivo;
+  if (a.tipo !== "xml" && a.tipo !== "dos") return f;
+  const nivel = a.tipo === "xml" ? a.nivel : f.columnas.map((_, i) => (i < a.corte ? "asiento" : "linea"));
+  const hayCab = nivel.includes("asiento");
+  f.estructura = hayCab ? "cabecera" : "linea";
+  f.columnas.forEach((c, i) => { c.en = hayCab && nivel[i] === "asiento" ? "cabecera" : "linea"; });
+  if (a.tipo === "dos") for (const i of a.union) f.columnas[i].rol = "asiento";
+  if (!f.columnas.some((c) => c.rol === "asiento")) {
+    // Un número entero que cambia en cada asiento, en la cabecera: es el número de asiento.
+    const i = f.columnas.findIndex((c, k) => c.en === "cabecera" && (c.rol === "cuenta" || c.rol === "fijo" || /NUM|NRO|ASIENTO|ID/.test(normH(c.titulo))) && ej.rows.slice(1).map((r) => String(r[k] ?? "").trim()).filter(Boolean).every((x) => /^\d{1,9}$/.test(x)));
+    if (i >= 0) { f.columnas[i].rol = "asiento"; delete f.columnas[i].valor; }
+  }
+  // La cuenta: la de la línea, nunca la de la cabecera.
+  if (!f.columnas.some((c) => c.rol === "cuenta" && c.en === "linea")) {
+    const i = f.columnas.findIndex((c) => c.en === "linea" && (c.rol === "texto" || c.rol === "detalle" || c.rol === "vacio" || c.rol === "fijo") && /CUENTA|CTA|IMPUT|CODIGO/.test(normH(c.titulo)));
+    if (i >= 0) { f.columnas.forEach((c) => { if (c.rol === "cuenta") c.rol = "vacio"; }); f.columnas[i].rol = "cuenta"; delete f.columnas[i].valor; }
+  }
+  const iA = f.columnas.findIndex((c) => c.rol === "asiento");
+  if (iA >= 0) f.asiento = aprenderNumeracion(ej.rows.slice(f.titulos ? 1 : 0).map((r) => String(r[iA] ?? "").trim()).filter(Boolean), []);
+  const iC = f.columnas.findIndex((c) => c.rol === "cuenta");
+  if (iC >= 0) f.cuenta = aprenderCuenta(ej.rows.slice(1).map((r) => String(r[iC] ?? "").trim()).filter(Boolean));
+  if (a.tipo === "xml") f.titulos = null; // los títulos son los nombres de los campos: no van como fila
+  return f;
 }
 // Con filas de cabecera, un texto que está en todas las cabeceras (el concepto) no es esporádico.
 function estructuraCab(datos, columnas) { return datos.some((x) => !filaDeImporte(x.r, columnas)) && datos.some((x) => filaDeImporte(x.r, columnas)); }
@@ -286,6 +368,12 @@ function cuentaCab(datos, columnas) { return datos.filter((x) => !filaDeImporte(
 function filaDeImporte(r, columnas) {
   return columnas.some((c, i) => ["monto", "debe", "haber", "importe", "importeConSigno", "importeDH"].includes(c.rol) && String(r[i] ?? "").trim() && !/^0+([.,]0+)?$/.test(String(r[i]).trim()))
     || columnas.some((c, i) => ["debe", "haber"].includes(c.rol) && String(r[i] ?? "").trim());
+}
+// 1, 2, 3, 1, 2…: vuelve a 1 en cada asiento (al menos una vez) y si no, sube de a uno.
+function esRenglon(llenos) {
+  if (llenos.length < 3 || !llenos.every((x) => /^\d{1,4}$/.test(x))) return false;
+  const n = llenos.map(Number);
+  return n[0] === 1 && n.slice(1).every((x, i) => x === 1 || x === n[i] + 1) && n.slice(1).some((x) => x === 1);
 }
 function corridas(vals) { // el mismo número en filas seguidas: es un número de asiento
   const v = vals.filter(Boolean);
@@ -332,9 +420,9 @@ function cuentaSegun(cuenta, f) {
  * Filas (valores ya formateados) de los asientos en el formato aprendido.
  * @returns {{ filas: Array<Array<string|number|{fecha:string}|null>>, faltanCodigos: string[] }}
  */
-export function filasAsientos(formato, ajustes) {
-  const f = formato, filas = [], faltan = new Set();
-  if (f.titulos) filas.push(f.titulos.map((t) => t ?? ""));
+/** Los valores de cada asiento, columna por columna: { cab: [...], lineas: [[...]] }. */
+export function asientosValores(formato, ajustes) {
+  const f = formato, asientos = [], faltan = new Set();
   const nros = new Map(); let correlativo = (f.asiento?.desde || 1) - 1;
   const fecha = (iso) => (f.fecha.patron === "excel" ? { fecha: iso } : formatearFecha(iso, f.fecha.patron));
   const nro = (n) => (f.asiento.ancho ? String(n).padStart(f.asiento.ancho, "0") : String(n));
@@ -344,11 +432,11 @@ export function filasAsientos(formato, ajustes) {
     let n;
     if (f.asiento.reinicio === "fecha") { n = (nros.get(a.fecha) || (f.asiento.desde || 1) - 1) + 1; nros.set(a.fecha, n); }
     else n = ++correlativo;
-    if (k > 0 && f.archivo.separadorEnBlanco) filas.push([]);
-    const valor = (c, l) => {
+    const valor = (c, l, j = 0) => {
       switch (c.rol) {
         case "fecha": return fecha(a.fecha);
         case "asiento": return nro(n);
+        case "renglon": return l ? String(j + 1) : null;
         case "concepto": return String(a.concepto || "").replace(/[\t\r\n]+/g, " ");
         case "detalle": return String(a.concepto || "").replace(/[\t\r\n]+/g, " ");
         case "fijo": return c.valor ?? "";
@@ -366,19 +454,55 @@ export function filasAsientos(formato, ajustes) {
       }
       return null;
     };
-    if (f.estructura === "cabecera") filas.push(f.columnas.map((c) => (c.en === "cabecera" || c.en === "ambas" ? valor(c, null) : null)));
-    for (const l of a.lineas) filas.push(f.columnas.map((c) => (f.estructura === "cabecera" && c.en === "cabecera" ? null : valor(c, l))));
+    asientos.push({ cab: f.columnas.map((c) => valor(c, null)), lineas: a.lineas.map((l, j) => f.columnas.map((c) => valor(c, l, j))) });
   });
-  return { filas, faltanCodigos: [...faltan] };
+  return { asientos, faltanCodigos: [...faltan] };
+}
+export function filasAsientos(formato, ajustes) {
+  const f = formato, filas = [];
+  const { asientos, faltanCodigos } = asientosValores(f, ajustes);
+  if (f.titulos && f.archivo.tipo !== "xml") filas.push(f.titulos.map((t) => t ?? ""));
+  asientos.forEach((as, k) => {
+    if (k > 0 && f.archivo.separadorEnBlanco) filas.push([]);
+    if (f.estructura === "cabecera") filas.push(f.columnas.map((c, i) => (c.en === "cabecera" || c.en === "ambas" ? as.cab[i] : null)));
+    for (const l of as.lineas) filas.push(f.columnas.map((c, i) => (f.estructura === "cabecera" && c.en === "cabecera" ? null : l[i])));
+  });
+  return { filas, faltanCodigos };
 }
 
 const aLatin1 = (t) => { const o = new Uint8Array(t.length); for (let i = 0; i < t.length; i++) { const c = t.charCodeAt(i); o[i] = c < 256 ? c : 63; } return o; };
 /** Archivo listo para importar: { bytes, ext, mime }. */
+const txtValor = (v) => (v == null ? "" : typeof v === "object" ? formatearFecha(v.fecha, "DD/MM/AAAA") : String(v));
+const codificar = (a, texto) => {
+  const cuerpo = a.codificacion === "utf-8" ? new TextEncoder().encode(texto) : aLatin1(texto);
+  return a.bom ? new Uint8Array([0xef, 0xbb, 0xbf, ...cuerpo]) : cuerpo;
+};
 export function generarArchivo(formato, ajustes) {
-  const { filas, faltanCodigos } = filasAsientos(formato, ajustes);
   const a = formato.archivo;
-  if (a.tipo === "xlsx") return { bytes: escribirXlsx([{ nombre: a.hoja || "Hoja1", filas }]), ext: "xlsx", mime: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", faltanCodigos };
-  const txt = (v) => (v == null ? "" : typeof v === "object" ? formatearFecha(v.fecha, "DD/MM/AAAA") : String(v));
+  if (a.tipo === "xml") {
+    const { asientos, faltanCodigos } = asientosValores(formato, ajustes);
+    return { bytes: codificar(a, generarXml(a, asientos, txtValor)), ext: a.ext || "xml", mime: "application/xml", faltanCodigos };
+  }
+  if (a.tipo === "dos") {
+    // Cabeceras en un archivo y movimientos en otro, cada uno con su forma; van juntos en un .zip.
+    const { asientos, faltanCodigos } = asientosValores(formato, ajustes);
+    const archivos = a.partes.map((p, k) => {
+      const desde = k === 0 ? 0 : a.corte, hasta = k === 0 ? a.corte : formato.columnas.length;
+      const filas = [];
+      if (p.titulos && formato.titulos) filas.push(formato.titulos.slice(desde, hasta).map((t) => t ?? ""));
+      for (const as of asientos) for (const r of k === 0 ? [as.cab] : as.lineas) filas.push(r.slice(desde, hasta));
+      return { nombre: p.nombre, bytes: renderPlano(p, filas) };
+    });
+    return { bytes: zipArchivos(archivos), ext: "zip", mime: "application/zip", faltanCodigos, archivos };
+  }
+  const { filas, faltanCodigos } = filasAsientos(formato, ajustes);
+  const bytes = renderPlano(a, filas);
+  return { bytes, ext: a.tipo === "xlsx" ? "xlsx" : a.ext || "txt", mime: a.tipo === "xlsx" ? "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" : a.ext === "csv" ? "text/csv" : "text/plain", faltanCodigos };
+}
+/** Filas → bytes de una planilla o un texto (separado o de ancho fijo), con la forma del ejemplo. */
+function renderPlano(a, filas) {
+  if (a.tipo === "xlsx") return escribirXlsx([{ nombre: a.hoja || "Hoja1", filas }]);
+  const txt = txtValor;
   let lineas;
   if (a.tipo === "delimitado") {
     const q = (s) => (s.includes(a.delimitador) || /["\r\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s);
@@ -391,18 +515,20 @@ export function generarArchivo(formato, ajustes) {
     }).join("").replace(/\s+$/, "") : ""));
   }
   const texto = lineas.join(a.eol || "\r\n") + (a.finalNL === false ? "" : a.eol || "\r\n");
-  const cuerpo = a.codificacion === "utf-8" ? new TextEncoder().encode(texto) : aLatin1(texto);
-  const bytes = a.bom ? new Uint8Array([0xef, 0xbb, 0xbf, ...cuerpo]) : cuerpo;
-  return { bytes, ext: a.ext || "txt", mime: a.ext === "csv" ? "text/csv" : "text/plain", faltanCodigos };
+  return codificar(a, texto);
 }
 
 /** Resumen en castellano de lo que se entendió (para mostrarlo antes de guardar). */
 export function describirFormato(f) {
   const a = f.archivo;
-  const archivo = a.tipo === "xlsx" ? "Excel (.xlsx)" : a.tipo === "fijo" ? `texto de ancho fijo (.${a.ext})` : `texto separado por ${{ "\t": "tabulación", ";": "punto y coma", ",": "coma", "|": "barra" }[a.delimitador]} (.${a.ext})`;
+  const plano = (x) => (x.tipo === "xlsx" ? "Excel (.xlsx)" : x.tipo === "fijo" ? `texto de ancho fijo (.${x.ext})` : `texto separado por ${{ "\t": "tabulación", ";": "punto y coma", ",": "coma", "|": "barra" }[x.delimitador]} (.${x.ext})`);
+  const archivo = a.tipo === "xml" ? `XML (.${a.ext})${a.estructuraXml?.asiento ? `: un <${a.estructuraXml.asiento}> por asiento y un <${a.estructuraXml.linea}> por cuenta` : `: un <${a.estructuraXml?.linea}> por línea`}`
+    : a.tipo === "dos" ? `dos archivos: ${a.partes.map((p) => `${p.papel} (${p.nombre}, ${plano(p)})`).join(" y ")}, unidos por el número de asiento; se descargan juntos en un .zip`
+    : a.tipo === "xlsx" ? "Excel (.xlsx)" : a.tipo === "fijo" ? `texto de ancho fijo (.${a.ext})` : `texto separado por ${{ "\t": "tabulación", ";": "punto y coma", ",": "coma", "|": "barra" }[a.delimitador]} (.${a.ext})`;
   const imp = f.importe.excel ? "números de Excel" : `${f.importe.miles ? `miles con "${f.importe.miles}", ` : ""}decimales con "${f.importe.decimal}"${f.importe.dudoso ? " (no se vio en el ejemplo: revisalo)" : ""}`;
   return [
-    `Archivo: ${archivo}${a.codificacion ? `, ${a.codificacion === "utf-8" ? "UTF-8" : "Windows/Latin-1"}` : ""}${f.titulos ? ", con títulos" : ", sin títulos"}`,
+    `Archivo: ${archivo}${a.codificacion ? `, ${a.codificacion === "utf-8" ? "UTF-8" : "Windows/Latin-1"}` : ""}${a.tipo === "xml" ? "" : f.titulos ? ", con títulos" : ", sin títulos"}`,
+    a.tipo === "xml" && fijosDelMolde(a.molde).length ? `Valores fijos del archivo (se repiten tal cual): ${fijosDelMolde(a.molde).join(" · ")}` : "",
     `Cada asiento: ${f.estructura === "cabecera" ? "una fila de cabecera y después una fila por cuenta" : "una fila por cuenta, repitiendo los datos del asiento"}${a.separadorEnBlanco ? ", con una línea en blanco entre asientos" : ""}`,
     `Fecha: ${f.fecha.patron === "excel" ? "fecha de Excel" : f.fecha.patron}`,
     `Importes: ${imp}`,

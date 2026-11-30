@@ -10,11 +10,12 @@ import { loadPdf, renderToCanvas } from "./pdf.js";
 import { extract, balanceCheck, autoDetect, matchScore, docYear, extractAnchors } from "./extract.js";
 import { buildTemplate } from "./template.js";
 import { esqueletoDePdf, elegirPropuesta } from "./ia.js";
-import { leerEjemplo, aprenderFormato, describirFormato, generarArchivo, filasAsientos, ROLES_ASIENTO } from "./core/formato-asientos.js";
+import { leerEjemplos, aprenderFormato, describirFormato, generarArchivo, filasAsientos, ROLES_ASIENTO } from "./core/formato-asientos.js";
 import {
-  fromExtract, resolveConfig, DEFAULTS, reconcile, arrastreSiguiente, pairKey, TIPOS_REGLA, reglaDesdeTexto, textoSugerido, classify,
+  fromExtract, resolveConfig, DEFAULTS, reconcile, arrastreSiguiente, pairKey, TIPOS_REGLA, reglaDesdeTexto, textoSugerido, leyendaAnonima, classify,
   papelSaldoASaldo, papelToMarkdown, papelToCsv, asientosToCsv, papelToPdf, papelToHojas, escribirXlsx, fmtCents, fmtISO as fmtISOcrudo,
   parseCsv, parseLedgerRows, detectLedgerColumns, leerXlsx, clasificarPlanilla, leerExtractoPlanilla, leerMercadoPago,
+  diagnostico, leerRegistrosFiscales, conciliarFiscal, crearPlantillaFiscal, reconocerPlantillaFiscal, registrosDeArcanum, ROLES_FISCAL, IMPUESTOS,
   leerLiquidaciones, crearPlantillaLiquidacion, reconocerPlantillaLiquidacion, ROLES_LIQUIDACION, DESCUENTOS, adivinarFilaEncabezado, crearPlantillaMayor, reconocerPlantillaMayor, ROLES_MAYOR,
 } from "./core/index.js";
 
@@ -31,7 +32,7 @@ const ICON = {
   sheet: svg(18, '<rect x="3" y="3" width="18" height="18" rx="2"/><path d="M3 9h18M3 15h18M9 3v18"/>'),
 };
 // Lo que llega del servidor (o de un mes anterior) puede traer cualquier cosa: solo colores conocidos y fechas escapadas.
-const COLORES = new Set(["verde", "amarillo", "rojo"]);
+const COLORES = new Set(["verde", "amarillo", "rojo", "azul"]);
 const dot = (c, lg) => `<span class="dot ${COLORES.has(c) ? c : "amarillo"}${lg ? " lg" : ""}"></span>`;
 const fmtISO = (iso) => esc(fmtISOcrudo(typeof iso === "string" ? iso : ""));
 
@@ -42,11 +43,15 @@ const LS_TPL_MAYOR = "fulgoria.plantillasMayor"; // plantillas de mayor por sist
 const LS_FORMATOS = "fulgoria.formatosAsientos"; // formatos de asientos aprendidos de un ejemplo
 const LS_TPL_LIQ = "fulgoria.plantillasLiquidacion"; // columnas de liquidaciones por procesadora
 const LS_REGLAS = "fulgoria.reglasClasificacion"; // reglas del estudio ("enseñar")
+const LS_TPL_FIS = "fulgoria.plantillasFiscal"; // columnas de Mis Retenciones / SIRCREB
 
 const state = {
   extracto: null,   // { name, pdf, columns, ext, check, seg, banco, error }
   mayor: null,      // { name, led, error }
   liquidaciones: [], // planillas de liquidaciones de tarjetas: { name, rows, data, error, archivo, docId }
+  fiscales: [],      // Mis Retenciones (ARCA) / SIRCREB: { name, rows, data, error, archivo, docId, plantilla }
+  fiscal: null,      // resultado de la conciliación fiscal
+  otrasCuentas: [],  // modo estudio: pendientes del banco de las otras cuentas del cliente en el mes
   arrastre: [],     // pendientes del mes anterior (cargados desde JSON)
   decisiones: { manuales: [], rechazados: [], confirmados: [] },
   modo: lsGet(LS_MODO) || "auto",
@@ -202,6 +207,11 @@ async function cargarPlanilla(file, { tipo = null, subir = true } = {}) {
     if (subir) x.docId = await estudioSubir("liquidacion", file);
     return;
   }
+  if (t === "fiscal") {
+    const x = cargarFiscalPlanilla(file.name, p, { archivo: file });
+    if (subir) x.docId = await estudioSubir("fiscal", file);
+    return;
+  }
   if (t === "mercadopago" || t === "extracto") {
     cargarExtractoPlanilla(file.name, p, t, { archivo: file, dudoso });
     if (subir) await estudioSubir("extracto", file);
@@ -230,6 +240,11 @@ function cargarExtractoPlanilla(name, p, tipo, { archivo = null, dudoso = false 
 }
 // ---------------------------------------------------------------- reglas del estudio ("enseñar")
 function reglasClasificacion() { return safeJson(lsGet(LS_REGLAS)) || []; }
+/** Reglas del estudio que clasificaron algún movimiento de este mes (texto, tipo y cuenta). */
+function reglasAplicadas(rec) {
+  const usadas = new Set(Object.values(rec.clasificacion).map((c) => c.regla).filter((r) => r && r.startsWith("estudio:")));
+  return reglasClasificacion().filter((r) => usadas.has(`estudio:${r.texto}`)).map((r) => `${r.texto}|${r.signo || 0}|${r.tipo}|${r.cuenta || ""}`).sort();
+}
 function guardarRegla(r, compartir = true) {
   const todas = reglasClasificacion().filter((x) => x.texto !== r.texto || (x.signo || 0) !== (r.signo || 0));
   todas.unshift(r);
@@ -251,6 +266,12 @@ function ensenarRegla(id) {
       <label>En<select name="signo"><option value="${Math.sign(m.cents)}" selected>${m.cents < 0 ? "débitos (sale plata)" : "créditos (entra plata)"}</option><option value="0">débitos y créditos</option></select></label>
       <label>Es<select name="tipo">${Object.entries(TIPOS_REGLA).map(([k, v]) => `<option value="${k}"${k === "comision" ? " selected" : ""}>${esc(v.texto)}</option>`).join("")}</select></label>
       <label id="reglaCuentaL" hidden>Cuenta<input name="cuenta" list="reglaCuentas" maxlength="120" placeholder="p. ej. 5.2.10 Seguros" /><datalist id="reglaCuentas">${cuentas.map((c) => `<option value="${esc(c)}"></option>`).join("")}</datalist></label>
+      ${iaEstado.disponible && !soloLectura() ? `<div class="c-ia-regla">
+        <label>¿No sabés qué es? Preguntale a la ${iaEstado.proveedor === "local" ? "IA local (no sale del estudio)" : "IA"}. Se manda solo este texto:<input name="iaTexto" value="${esc(leyendaAnonima(m.descripcion))}" maxlength="100" /></label>
+        <small class="muted">Sin importe, fecha, CUIT, CBU ni ningún número: cada número va como #. Si quedó un nombre, borralo antes de preguntar.</small>
+        <div><button type="button" class="btn sm" id="reglaIA">Sugerir con IA</button></div>
+        <div id="reglaIARes" class="c-nota" hidden></div>
+      </div>` : ""}
       <div id="reglaVista" class="c-nota"></div>
       <div class="modal-acciones"><button type="button" class="btn ghost" id="verReglas">Ver reglas</button><button class="btn primary" type="submit">Guardar regla</button></div>
     </form>`);
@@ -267,6 +288,21 @@ function ensenarRegla(id) {
       : `<span class="bad">No toca ningún movimiento de este mes: revisá el texto.</span>`;
   };
   f.addEventListener("input", vista); f.addEventListener("change", vista); vista();
+  $("reglaIA")?.addEventListener("click", async () => {
+    const res = $("reglaIARes"), btn = $("reglaIA");
+    const leyenda = leyendaAnonima(f.iaTexto.value);
+    f.iaTexto.value = leyenda; // lo que se ve es exactamente lo que se manda
+    if (leyenda.replace(/[# ]/g, "").length < 3) { res.hidden = false; res.textContent = "Quedó vacío: escribí algunas palabras de la leyenda."; return; }
+    btn.disabled = true; res.hidden = false; res.classList.remove("bad"); res.textContent = "Consultando…";
+    try {
+      const r = await fetch("/api/ia/regla", { method: "POST", credentials: "same-origin", headers: { "content-type": "application/json" }, body: JSON.stringify({ leyenda, signo: Math.sign(m.cents) }) });
+      const j = await r.json();
+      if (!r.ok) throw new Error(j.mensaje || `error ${r.status}`);
+      f.tipo.value = j.tipo; f.texto.value = j.texto; vista();
+      res.innerHTML = `<b>${esc(TIPOS_REGLA[j.tipo]?.texto || j.tipo)}</b> · confianza ${esc(j.confianza)}. ${esc(j.explicacion)} <span class="muted">Revisalo antes de guardar: la regla queda para todo el estudio.</span>`;
+    } catch (e) { res.classList.add("bad"); res.textContent = "No se pudo consultar a la IA: " + e.message; }
+    finally { btn.disabled = false; }
+  });
   f.addEventListener("submit", (e) => {
     e.preventDefault();
     const r = leer();
@@ -357,6 +393,213 @@ function mapearLiquidacion(i) {
   enlazar();
 }
 
+// ---------------------------------------------------------------- diagnóstico anónimo
+// Para la prueba con clientes reales: la forma de lo que pasó, sin datos. Se ve entero antes de bajarlo.
+const erroresJs = [];
+window.addEventListener("error", (e) => { erroresJs.push(String(e.message || e.error || "error")); if (erroresJs.length > 20) erroresJs.shift(); });
+window.addEventListener("unhandledrejection", (e) => { erroresJs.push(String(e.reason?.message || e.reason || "promesa rechazada")); if (erroresJs.length > 20) erroresJs.shift(); });
+function armarDiagnostico(leyendas) {
+  const x = state.extracto;
+  let esqueleto = null;
+  try { if (x?.pdf?.pages) esqueleto = esqueletoDePdf(x.pdf.pages); } catch { /* sin esqueleto */ }
+  return diagnostico({
+    version: (document.querySelector('meta[name="fulgoria-version"]')?.content || "").trim(),
+    extracto: x, mayor: state.mayor, liquidaciones: state.liquidaciones, fiscales: state.fiscales,
+    rec: state.rec, fiscal: state.fiscal, esqueleto, leyendas, errores: erroresJs,
+  });
+}
+function abrirDiagnostico() {
+  const pinta = (leyendas) => JSON.stringify(armarDiagnostico(leyendas), null, 2);
+  abrirModal("Diagnóstico anónimo", `<p style="font-size:13px">Sirve para entender qué pasó sin ver los datos: qué se reconoció, qué columnas, cuántos movimientos, cómo se emparejaron y qué quedó sin clasificar. <b>No lleva importes, fechas, nombres de archivo, CUIT ni descripciones.</b> Abajo está entero, tal cual se descarga.</p>
+    <label class="c-check"><input type="checkbox" id="diagLeyendas" /> Incluir las leyendas del banco que Fulgoria no reconoció (sin números; pueden tener un nombre: revisalas)</label>
+    <pre class="c-diag-pre" id="diagPre"></pre>
+    <div class="modal-acciones"><button class="btn primary" id="diagBajar">Descargar</button></div>`, { ancho: true });
+  const act = () => { $("diagPre").textContent = pinta($("diagLeyendas").checked); };
+  $("diagLeyendas").addEventListener("change", act); act();
+  $("diagBajar").addEventListener("click", () => {
+    descargarBytes(`fulgoria-diagnostico-${new Date().toISOString().slice(0, 10)}.json`, new TextEncoder().encode($("diagPre").textContent), "application/json");
+    cerrarModal();
+  });
+}
+
+// ---------------------------------------------------------------- conciliación fiscal
+// Mis Retenciones de ARCA (exportado a mano o traído con ARCANUM) y SIRCREB, contra lo que el
+// banco cobró. Se lee igual que las liquidaciones: por encabezados, o con columnas indicadas una vez.
+function plantillasFiscal() { return safeJson(lsGet(LS_TPL_FIS)) || []; }
+function guardarPlantillaFiscal(tpl, compartir = true) {
+  const todas = plantillasFiscal().filter((t) => t.nombre !== tpl.nombre);
+  todas.push(tpl);
+  lsSet(LS_TPL_FIS, JSON.stringify(todas));
+  if (compartir && est.activo && puedo("editar")) srv("PUT", "/plantillas", { tipo: "fiscal", nombre: tpl.nombre, plantilla: tpl });
+}
+const esDeArcanum = (name) => /^arca-arcanum-/i.test(name);
+function cargarFiscalPlanilla(name, p, { archivo = null, docId = null, lectura = null } = {}) {
+  const x = { name, rows: p.rows, archivo, docId, data: null, error: null, plantilla: null, arcanum: esDeArcanum(name) };
+  try {
+    const rec = lectura || reconocerPlantillaFiscal(p.rows, plantillasFiscal());
+    const origen = rec?.plantilla?.origen || (/sircreb/i.test(name) ? "sircreb" : "arca");
+    x.data = leerRegistrosFiscales(p.rows, rec ? { headerRow: rec.headerRow, map: rec.map, doc: name, origen } : { doc: name, origen });
+    x.plantilla = rec?.plantilla?.nombre || null;
+    if (!x.data.registros.length && !x.arcanum) x.error = "No encontré retenciones ni percepciones con fecha e importe en la planilla.";
+  } catch (e) { x.error = e.message; }
+  const i = state.fiscales.findIndex((y) => y.name === name);
+  if (i >= 0) state.fiscales[i] = x; else state.fiscales.push(x);
+  return x;
+}
+/** Todos los registros fiscales cargados (ids únicos entre archivos), o null si no hay ninguno. */
+function registrosFiscales() {
+  const ok = state.fiscales.filter((x) => x.data);
+  return ok.length ? ok.flatMap((x, k) => x.data.registros.map((r) => ({ ...r, id: `F${k + 1}${r.id}` }))) : null;
+}
+function quitarFiscal(i) {
+  state.fiscales.splice(i, 1);
+  if (est.activo) est.docs.fiscales = state.fiscales.map((x) => x.docId).filter(Boolean);
+  run();
+}
+/** Indicar a mano las columnas de un archivo de retenciones (queda como plantilla del estudio). */
+function mapearFiscal(i) {
+  const x = state.fiscales[i];
+  if (!x?.rows) return;
+  let hr = Math.max(0, x.rows.findIndex((r) => r.filter((c) => c && !/\d{2}/.test(c)).length >= 3));
+  const roles = Object.entries(ROLES_FISCAL);
+  const pinta = () => {
+    const enc = x.rows[hr] || [];
+    const actual = x.data?.mapeo || {};
+    const rolDe = (c) => Object.keys(actual).find((r) => actual[r] === c) || "ignorar";
+    return `<label class="c-map-f">Fila de los encabezados<input type="number" min="1" max="${x.rows.length}" id="fisFila" value="${hr + 1}" /></label>
+      <label class="c-map-f wide">Nombre<input id="fisNombre" value="${esc(x.plantilla || "")}" placeholder="p. ej. Mis Retenciones, SIRCREB Córdoba" /></label>
+      <label class="c-map-f wide">Qué es<select id="fisOrigen"><option value="arca">Mis Retenciones (ARCA)</option><option value="sircreb"${/sircreb/i.test(x.name) ? " selected" : ""}>SIRCREB (todo es Ingresos Brutos)</option></select></label>
+      <div class="c-tablero"><table><thead><tr><th>Columna</th><th>Ejemplo</th><th>Es…</th></tr></thead><tbody>${enc.map((h, c) => `<tr><td>${esc(h || `Columna ${c + 1}`)}</td><td class="muted">${esc(String(x.rows[hr + 1]?.[c] ?? "").slice(0, 24))}</td><td><select data-fisrol="${c}">${roles.map(([k, t]) => `<option value="${k}"${k === rolDe(c) ? " selected" : ""}>${esc(t)}</option>`).join("")}</select></td></tr>`).join("")}</tbody></table></div>
+      <div class="modal-acciones"><button class="btn primary" id="fisGuardar">Guardar y leer</button></div>`;
+  };
+  abrirModal("Columnas del registro de retenciones", pinta(), { ancho: true });
+  const enlazar = () => {
+    $("fisFila").addEventListener("change", () => { hr = Math.max(0, Math.min(x.rows.length - 1, Number($("fisFila").value) - 1)); $("modalBody").innerHTML = pinta(); enlazar(); });
+    $("fisGuardar").addEventListener("click", () => {
+      const map = {};
+      $("modalBody").querySelectorAll("[data-fisrol]").forEach((s) => { if (s.value !== "ignorar" && map[s.value] == null) map[s.value] = +s.dataset.fisrol; });
+      try {
+        const tpl = crearPlantillaFiscal({ nombre: $("fisNombre").value.trim() || "Retenciones", rows: x.rows, headerRow: hr, map, origen: $("fisOrigen").value });
+        guardarPlantillaFiscal(tpl);
+        cargarFiscalPlanilla(x.name, { rows: x.rows }, { archivo: x.archivo, docId: x.docId, lectura: { headerRow: hr, map, plantilla: tpl } });
+        cerrarModal(); run();
+        toast(`Columnas guardadas como "${tpl.nombre}": la próxima vez se reconoce solo.`);
+      } catch (e) { toast(e.message); }
+    });
+  };
+  enlazar();
+}
+
+/** Trae Mis Retenciones del cliente (por su CUIT) para el mes abierto, vía ARCANUM. */
+async function traerDeArcanum() {
+  if (!est.activo || !est.abierto || !est.cuenta) return toast("Abrí un cliente, una cuenta y un mes.");
+  if (!String(est.cliente?.cuit || "").replace(/\D/g, "")) {
+    // ARCA busca por CUIT: si el cliente no lo tiene cargado, se pide una vez y queda guardado.
+    return formModal(`CUIT de ${est.cliente?.nombre || "el cliente"}`, [{ k: "cuit", t: "CUIT (ARCA busca las retenciones por CUIT)", req: true, ph: "30-12345678-9" }], async (d) => {
+      const r = await srv("PATCH", `/clientes/${est.cliente.id}`, { cuit: d.cuit.trim() });
+      if (!r.ok) { toast(r.body.mensaje || "No pude guardar el CUIT."); return false; }
+      est.cliente.cuit = r.body.cuit; const c = est.clientes.find((x) => x.id === est.cliente.id); if (c) c.cuit = r.body.cuit;
+      setTimeout(traerDeArcanum, 0); return true;
+    });
+  }
+  const periodo = est.abierto.periodo, desde = `${periodo}-01`, hasta = finDeMes(desde);
+  toast("Pidiendo Mis Retenciones a ARCANUM…");
+  const r = await srv("POST", `/cuentas/${est.cuenta.id}/arcanum/retenciones`, { desde, hasta });
+  if (!r.ok) return toast(r.body?.mensaje || "ARCANUM no respondió.", 7000);
+  // ARCANUM dice qué parte del mes ya bajó de ARCA. Si no está todo, no se importa a medias.
+  const cob = r.body.cobertura;
+  if (cob && !cob.cubre) return arcanumSinElMes(periodo, desde, hasta, cob);
+  const regs = registrosDeArcanum(r.body);
+  // Se guarda como un archivo más del mes (queda la evidencia de lo que ARCA informó ese día).
+  const imp = (c) => (c / 100).toFixed(2).replace(".", ",");
+  const csv = [["Fecha", "Impuesto", "Régimen", "Tipo", "Importe retenido/percibido", "CUIT agente", "Denominación agente", "Número certificado"].join(";"),
+    ...regs.map((x) => [fmtISOcrudo(x.fecha), IMPUESTOS[x.impuesto], x.regimen, x.tipo === "retencion" ? "Retención" : "Percepción", imp(x.cents), x.agenteCuit, x.agente, x.certificado].map((v) => `"${String(v ?? "").replace(/"/g, '""')}"`).join(";"))].join("\n");
+  const nombre = `arca-arcanum-${r.body.cuit}-${periodo}.csv`;
+  const previo = state.fiscales.findIndex((x) => x.name === nombre);
+  if (previo >= 0) { state.fiscales.splice(previo, 1); est.docs.fiscales = state.fiscales.map((x) => x.docId).filter(Boolean); }
+  await cargarPlanilla(new File([csv], nombre, { type: "text/csv" }), { tipo: "fiscal" });
+  run();
+  toast(regs.length ? `ARCA informa ${regs.length === 1 ? "1 retención o percepción" : `${regs.length} retenciones y percepciones`} en ${periodo}.` : `ARCA no tiene retenciones ni percepciones informadas en ${periodo}.`);
+}
+
+/** ARCANUM todavía no tiene el mes: ofrecer que lo baje de ARCA (o decir que ya lo está bajando). */
+function arcanumSinElMes(periodo, desde, hasta, cob) {
+  if (cob.enCurso) return toast(`ARCANUM está bajando Mis Retenciones de ARCA (corrida ${cob.enCurso.corrida || "en curso"}). Volvé a tocar "Traer de ARCA" en unos minutos.`, 7000);
+  const fallo = cob.ultimaCorrida?.estado === "error" && cob.ultimaCorrida.error;
+  abrirModal("ARCANUM todavía no tiene este mes", `<p>ARCANUM no bajó de ARCA ${cob.faltan?.length && (cob.faltan[0].desde !== desde || cob.faltan[0].hasta !== hasta) ? "todo " : ""}${esc(periodo)}. Puede entrar a ARCA con su robot y bajarlo ahora: tarda unos minutos, y si ARCA pide un captcha alguien lo resuelve desde ARCANUM.</p>
+    ${fallo ? `<p class="c-aviso">La última vez falló: ${esc(cob.ultimaCorrida.error)}</p>` : ""}
+    ${cob.credencial === false ? `<p class="c-aviso">ARCANUM no tiene la clave fiscal de este cliente: cargala primero en ARCANUM (Mis Comprobantes → credencial del CUIT).</p>` : ""}
+    <div class="modal-acciones"><button class="btn primary" id="arcBajar"${cob.credencial === false ? " disabled" : ""}>Bajarlo ahora</button></div>`);
+  $("arcBajar").addEventListener("click", async () => {
+    $("arcBajar").disabled = true;
+    const x = await srv("POST", `/cuentas/${est.cuenta.id}/arcanum/sincronizar`, { desde, hasta });
+    cerrarModal();
+    toast(x.ok ? `ARCANUM está entrando a ARCA${x.body.corrida ? ` (corrida ${x.body.corrida})` : ""}. En unos minutos volvé a tocar "Traer de ARCA".` : x.body?.mensaje || "ARCANUM no pudo empezar.", 8000);
+  });
+}
+
+function renderFiscal(rec) {
+  const el = $("fiscal");
+  if (!el) return;
+  const fz = state.fiscal;
+  const puedeArcanum = est.activo && est.arcanum && est.abierto && !soloLectura();
+  const btnArcanum = puedeArcanum ? `<button class="btn sm${fz ? " ghost" : " primary"}" data-arcanum="1">${fz?.fuentes.some(esDeArcanum) ? "Volver a traer de ARCA" : "Traer de ARCA (ARCANUM)"}</button>` : "";
+  if (!fz) {
+    // Sin registros: si el banco cobró algo fiscal, se avisa que se puede controlar.
+    const fisc = Object.entries(rec.clasificacion).filter(([id, c]) => /^(retencion_iibb|percepcion_|impuesto_25413)/.test(c.tipo) && rec.movimientos[id] && !rec.movimientos[id].arrastre);
+    if (!fisc.length) { el.innerHTML = ""; return; }
+    const total = fisc.reduce((s, [id]) => s - rec.movimientos[id].cents, 0);
+    el.innerHTML = `<details class="c-card" data-k="fiscal"><summary>${dot("amarillo")}<span class="t">Conciliación fiscal: el banco cobró ${fisc.length === 1 ? "1 retención o percepción" : `${fisc.length} retenciones y percepciones`}</span><span class="num muted">${fmtCents(total)}</span><span class="acts">${btnArcanum}</span><span class="chev">${ICON.chev}</span></summary>
+      <div class="c-card-body"><div class="c-nota">Para saber si se pueden computar, comparalas con lo que el agente informó: soltá <b>Mis Retenciones</b> (ARCA → Mis Retenciones → exportar) o el reporte de <b>SIRCREB</b>${puedeArcanum ? ", o traelas directo de ARCA con ARCANUM" : est.activo && !est.arcanum && puedo("administrar") ? ". También se pueden traer directo de ARCA si configurás ARCANUM (Ajustes → ARCANUM, arriba)" : ""}.</div></div></details>`;
+    return;
+  }
+  const filas = Object.values(fz.porImpuesto).map((v) => `<tr><td>${esc(v.nombre)}${v.totalCoincide ? ` <span class="muted">· coincide el total del mes</span>` : ""}</td><td class="num">${fmtCents(v.banco)}</td><td class="num">${fmtCents(v.registro)}</td><td class="num${v.diferencia && !v.totalCoincide ? " bad" : ""}">${fmtCents(v.diferencia)}</td></tr>`).join("");
+  const item = (i, why) => `<div class="c-item"><span class="f">${fmtISO(i.fecha)}</span><span class="d">${esc(why)}</span><span class="i">${fmtCents(i.cents)}</span></div>`;
+  const soloB = fz.soloBanco.map((i) => item(i, `${IMPUESTOS[i.impuesto]} · ${i.descripcion}`)).join("");
+  const soloR = fz.soloRegistro.map((i) => item(i, `${IMPUESTOS[i.impuesto]}${i.agente ? ` · ${i.agente}` : ""}${i.certificado ? ` · cert. ${i.certificado}` : ""}`)).join("");
+  const titulo = fz.ok ? `Conciliación fiscal: todo lo que cobró el banco figura en ARCA` : `Conciliación fiscal: ${fz.soloBanco.length ? `${plural(fz.soloBanco.length, "cobro")} sin informar` : ""}${fz.soloBanco.length && fz.soloRegistro.length ? " · " : ""}${fz.soloRegistro.length ? `${plural(fz.soloRegistro.length, "registro")} sin débito en este extracto` : ""}`;
+  el.innerHTML = `<details class="c-card" data-k="fiscal"${fz.ok ? "" : " open"}><summary>${dot(fz.ok ? "verde" : fz.soloBanco.length ? "rojo" : "amarillo")}<span class="t">${esc(titulo)}</span><span class="acts">${btnArcanum}</span><span class="chev">${ICON.chev}</span></summary>
+    <div class="c-card-body">
+      <div class="c-tablero"><table><thead><tr><th>Impuesto</th><th class="num">Cobró el banco</th><th class="num">Informado</th><th class="num">Diferencia</th></tr></thead><tbody>${filas}</tbody></table></div>
+      ${soloB ? `<div class="c-nota"><b>Cobradas por el banco y no informadas.</b> Así no se pueden computar: pedile al agente (el banco) que las informe o la constancia.</div>${soloB}` : ""}
+      ${soloR ? `<div class="c-nota"><b>Informadas y sin débito en este extracto.</b> Puede ser otra cuenta del cliente, otro período, o un error del agente.</div>${soloR}` : ""}
+      <div class="c-nota">Coinciden partida por partida: ${fz.coinciden.length}${fz.coincidenPorTotal.length ? ` · por total del mes: ${esc(fz.coincidenPorTotal.map((k) => IMPUESTOS[k]).join(", "))}` : ""}. Registros: ${esc(fz.fuentes.join(", "))}.</div>
+    </div></details>`;
+}
+
+async function abrirConfigArcanum() {
+  const r = await srv("GET", "/arcanum/config");
+  if (!r.ok) return toast(r.body.mensaje || "No pude abrir la configuración de ARCANUM.");
+  const v = r.body;
+  abrirModal("ARCANUM: Mis Retenciones de ARCA", `<p>${v.disponible ? `Conectado a <b>${esc(v.url)}</b> (${v.origen === "panel" ? "configurado acá" : "desde el .env del servidor"}).` : "Sin conectar: las retenciones se suben a mano (exportadas de ARCA o de SIRCREB)."}</p>
+    <form class="c-form" id="arcForm" autocomplete="off">
+      <label>Dirección de ARCANUM<input name="url" value="${esc(v.url)}" placeholder="https://arcanum.tu-estudio.com" required /></label>
+      <label>Clave de API de ARCANUM<input name="apiKey" type="password" autocomplete="new-password" placeholder="${v.clave ? `guardada (${esc(v.clave)}); dejala vacía para mantenerla` : "pegala acá"}" /></label>
+      <p class="muted" style="font-size:12px;margin:0">Fulgoria le pide a ARCANUM (2.5.0 o superior) las retenciones y percepciones informadas para el CUIT del cliente en el mes abierto; si ARCANUM no las bajó todavía, le pide que entre a ARCA a buscarlas. ARCANUM entra con la clave fiscal que tiene cargada para ese CUIT y en ARCA solo consulta. La clave de API de ARCANUM necesita rol operador (con los CUIT de los clientes) o admin para eso; con lectura solo se puede leer lo ya bajado. ${v.puedeGuardarClave ? "La clave se guarda cifrada y no se vuelve a mostrar." : "<b>Para guardar una clave hace falta DOCS_CLAVE en el servidor.</b>"}</p>
+      <div id="arcRes" class="c-nota" hidden></div>
+      <div class="modal-acciones">${v.origen === "panel" ? `<button type="button" class="btn ghost" id="arcQuitar">Desconectar</button>` : ""}<button type="button" class="btn" id="arcProbar">Probar</button><button class="btn primary" type="submit">Guardar</button></div>
+    </form>`);
+  const f = $("arcForm");
+  const datos = () => ({ url: f.url.value.trim(), ...(f.apiKey.value ? { apiKey: f.apiKey.value } : {}) });
+  const nota = (txt, mal = false) => { const n = $("arcRes"); n.hidden = false; n.textContent = txt; n.classList.toggle("bad", mal); };
+  $("arcProbar").addEventListener("click", async () => {
+    nota("Probando…");
+    const x = await srv("POST", "/arcanum/probar", datos());
+    nota(x.ok ? `ARCANUM responde${x.body.version ? ` (versión ${x.body.version})` : ""}.` : x.body.mensaje || "No respondió.", !x.ok);
+  });
+  $("arcQuitar")?.addEventListener("click", async () => {
+    const x = await srv("DELETE", "/arcanum/config");
+    if (!x.ok) return nota(x.body.mensaje || "No pude desconectar.", true);
+    est.arcanum = x.body.disponible; cerrarModal(); toast(x.body.disponible ? "ARCANUM vuelve a tomar la configuración del .env." : "ARCANUM desconectado."); if (state.rec) renderFiscal(state.rec);
+  });
+  f.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const x = await srv("PUT", "/arcanum/config", datos());
+    if (!x.ok) return nota(x.body.mensaje || "No pude guardar.", true);
+    est.arcanum = x.body.disponible; cerrarModal(); toast("ARCANUM conectado: en cada mes aparece «Traer de ARCA»."); if (state.rec) renderFiscal(state.rec);
+  });
+}
+
 /** Cambia una planilla de lugar (extracto ⇄ mayor) cuando Fulgoria no pudo saber cuál era. */
 async function cambiarPlanilla(destino) {
   const desde = destino === "mayor" ? state.extracto : state.mayor;
@@ -365,8 +608,9 @@ async function cambiarPlanilla(destino) {
   if (est.activo) est.docs[destino === "mayor" ? "extracto" : "mayor"] = null;
   await cargarPlanilla(desde.archivo, { tipo: destino });
   if (destino === "liquidacion") { const i = state.liquidaciones.length - 1; if (state.liquidaciones[i]?.error) mapearLiquidacion(i); }
+  if (destino === "fiscal") { const i = state.fiscales.length - 1; if (state.fiscales[i]?.error) mapearFiscal(i); }
   run();
-  toast(destino === "mayor" ? "Listo: esa planilla ahora es el mayor." : "Listo: esa planilla ahora es el extracto.");
+  toast({ mayor: "Listo: esa planilla ahora es el mayor.", liquidacion: "Listo: esa planilla ahora es una liquidación de tarjetas.", fiscal: "Listo: esa planilla ahora es un registro de retenciones." }[destino] || "Listo: esa planilla ahora es el extracto.");
 }
 
 // ---------------------------------------------------------------- mapear columnas del mayor
@@ -497,7 +741,11 @@ function run() {
     lectura: { banco: !!x.check.globalOk, libros: m.led.control.ok !== false },
     liquidaciones: liquidacionesCargadas(),
     reglas: reglasClasificacion().map(reglaDesdeTexto).filter(Boolean),
+    otrasCuentas: est.activo ? state.otrasCuentas : [],
+    cuentaPropia: est.activo && est.cuenta ? (cfg().cuentas.banco !== DEFAULTS.cuentas.banco ? cfg().cuentas.banco : est.cuenta.nombre) : null,
   });
+  const registros = registrosFiscales();
+  state.fiscal = registros ? { ...conciliarFiscal({ banco: x.data.movs, clasificacion: state.rec.clasificacion, registros, cfg: cfg(), periodo: { desde, hasta } }), fuentes: state.fiscales.filter((f) => f.data).map((f) => f.name) } : null;
   renderResult();
   renderFlujo();
   programarGuardado();
@@ -530,7 +778,7 @@ function renderDocs() {
       <div class="s">${plural(x.data.movs.length, "movimiento")} · saldo ${fmtCents(x.data.apertura)} → ${fmtCents(x.data.cierre)} · ${ok ? "lectura verificada con la regla del saldo" : `<b>la lectura no cierra</b> (diferencia ${fmtCents(Math.round(((x.check.closing ?? 0) - (x.check.computed ?? 0)) * 100))}): ${iaEstado.disponible && !soloLectura() ? "pedile a la IA que lea las columnas, o ajustalas" : "ajustá las columnas"} en el <a class="link" href="./">Extractor</a>`}${x.plantilla === "ia" ? " · columnas leídas por la IA" : x.plantilla ? " · plantilla reconocida" : ""}${x.pdf.scanned ? " · OCR" : ""}</div>${!ok && iaEstado.disponible && !soloLectura() ? `<button class="btn sm primary" data-ia="1" style="margin-top:8px">Pedirle a la IA que lea las columnas</button>` : ""}${sel}</div></div>`;
   })() : `<div class="c-doc falta">${ICON.doc}<div><div class="k">Extracto</div><div class="s">Falta el extracto: PDF, imagen, Excel o CSV del banco, o el reporte de Mercado Pago.</div></div></div>`;
   const docM = m ? (m.error
-    ? `<div class="c-doc">${dot("rojo")}<div><div class="k">Mayor</div><div class="n">${esc(m.name)}</div><div class="s">${esc(m.error)}${m.dudoso && m.archivo && !soloLectura() ? ` · <button class="lnk" data-cambiar="extracto">es el extracto</button>` : ""}${m.archivo && !soloLectura() ? ` · <button class="lnk" data-cambiar="liquidacion">es una liquidación de tarjetas</button>` : ""}</div>${m.rows ? `<button class="btn sm primary" data-mapear="1" style="margin-top:8px">Indicar columnas</button>` : ""}</div></div>`
+    ? `<div class="c-doc">${dot("rojo")}<div><div class="k">Mayor</div><div class="n">${esc(m.name)}</div><div class="s">${esc(m.error)}${m.dudoso && m.archivo && !soloLectura() ? ` · <button class="lnk" data-cambiar="extracto">es el extracto</button>` : ""}${m.archivo && !soloLectura() ? ` · <button class="lnk" data-cambiar="liquidacion">es una liquidación de tarjetas</button> · <button class="lnk" data-cambiar="fiscal">es un registro de retenciones</button>` : ""}</div>${m.rows ? `<button class="btn sm primary" data-mapear="1" style="margin-top:8px">Indicar columnas</button>` : ""}</div></div>`
     : (() => {
       const c = m.led.control;
       const est = c.ok === true ? "verde" : c.ok === false ? "rojo" : "amarillo";
@@ -549,7 +797,15 @@ function renderDocs() {
     return `<div class="c-doc">${dot(ok ? "verde" : "rojo")}<div><div class="k">Liquidaciones de tarjetas${marcas ? " · " + esc(marcas) : ""}</div><div class="n">${esc(l.name)}</div>
       <div class="s">${ls.length} ${ls.length === 1 ? "liquidación" : "liquidaciones"} · ventas ${fmtCents(suma((x) => x.bruto))} − descuentos ${fmtCents(desc)} = neto ${fmtCents(suma((x) => x.neto))} · ${ok ? "cada una verificada" : `<b>${l.data.control.filasConError.length ? `no cierran las filas ${l.data.control.filasConError.slice(0, 5).join(", ")}` : "sin bruto y neto para verificar"}</b>`}${l.plantilla ? ` · plantilla ${esc(l.plantilla)}` : ""}${acc}</div></div></div>`;
   }).join("");
-  $("docs").innerHTML = docX + docM + docL + docA;
+  const docF = state.fiscales.map((f, i) => {
+    const acc = soloLectura() ? "" : ` · <button class="lnk" data-mapfis="${i}">columnas</button> · <button class="lnk" data-quitarfis="${i}">quitar</button>`;
+    if (f.error) return `<div class="c-doc">${dot("rojo")}<div><div class="k">Retenciones y percepciones</div><div class="n">${esc(f.name)}</div><div class="s">${esc(f.error)}${acc}</div>${f.rows && !soloLectura() ? `<button class="btn sm primary" data-mapfis="${i}" style="margin-top:8px">Indicar columnas</button>` : ""}</div></div>`;
+    const rs = f.data.registros, imps = [...new Set(rs.map((r) => IMPUESTOS[r.impuesto]))].join(", ");
+    return `<div class="c-doc">${dot("verde")}<div><div class="k">Retenciones y percepciones${f.arcanum ? " · ARCA vía ARCANUM" : ""}</div><div class="n">${esc(f.name)}</div>
+      <div class="s">${plural(rs.length, "registro")} · ${fmtCents(rs.reduce((a, r) => a + r.cents, 0))}${imps ? ` · ${esc(imps)}` : ""}${f.plantilla ? ` · plantilla ${esc(f.plantilla)}` : ""}${acc}</div></div></div>`;
+  }).join("");
+  const diag = x || m ? `<div class="c-diag"><button class="lnk" data-diag="1">¿Algo no se leyó o no concilió bien? Descargá un diagnóstico anónimo</button></div>` : "";
+  $("docs").innerHTML = docX + docM + docL + docF + docA + diag;
   $("segSel")?.addEventListener("change", (e) => { elegirSegmento(+e.target.value); resetDecisiones(); run(); });
   $("quitarArrastre")?.addEventListener("click", () => { state.arrastre = []; run(); });
 }
@@ -563,6 +819,7 @@ function renderResult() {
   $("mesa").hidden = !sport;
   renderEstado(rec);
   renderBandeja(rec);
+  renderFiscal(rec);
   renderPapel(rec);
   if (sport) { renderMesa(rec); renderMandos(); }
 }
@@ -614,6 +871,7 @@ const NOTAS = {
   egresos_a_revisar: "Están registrados como salida y el banco no los debitó. Si son cheques viejos, conviene confirmar si siguen en circulación.",
   lectura_no_verificada: "Los movimientos leídos no explican los saldos del documento: puede faltar una fila, una columna estar mal marcada o una página no haberse leído. Mientras tanto, nada se confirma solo. Abrí el extracto en el Extractor, ajustá las columnas y guardá la plantilla del banco.",
   emparejamientos_a_confirmar: "Son propuestas razonables pero no seguras. Confirmalas o marcá \"No es esto\" para que busque otra opción.",
+  transferencias_propias: "Plata que pasó entre dos cuentas del mismo cliente (otra cuenta bancaria o Mercado Pago), por el mismo importe y en fechas cercanas. No hay que pedirle nada al cliente: el asiento se propone una sola vez, en la cuenta que recibe la plata.",
   liquidaciones_tarjeta: "El banco acreditó el neto de liquidaciones de tarjetas. La liquidación explica la diferencia con las ventas (arancel, IVA, costo financiero, retenciones) y cada asiento ya la abre en sus cuentas: descargalos para importarlos en tu sistema.",
   ajustes_bancarios: "El banco los debitó o acreditó y todavía no están en libros. Ya están clasificados y con su asiento propuesto: descargalos para importarlos en tu sistema.",
   pendientes_normales: "Partidas registradas cerca del cierre que el banco todavía no procesó. Es normal: se arrastran al mes siguiente.",
@@ -631,7 +889,7 @@ function renderBandeja(rec) {
       body = ms.map((m) => pairHtml(m)).join("");
       if (t.certeza === "amarillo" && ms.length > 1) acts = `<button class="btn sm" data-confall="1">Confirmar todos</button>`;
     } else if (t.ids.length) {
-      const ajuste = t.clave === "ajustes_bancarios" || t.clave === "liquidaciones_tarjeta";
+      const ajuste = t.clave === "ajustes_bancarios" || t.clave === "liquidaciones_tarjeta" || t.clave === "transferencias_propias";
       const ensenable = !soloLectura() && ["ajustes_bancarios", "creditos_no_identificados", "debitos_no_identificados"].includes(t.clave);
       body = t.ids.map((id) => {
         const a = ajuste ? rec.ajustes.find((x) => x.origen.includes(id)) : null;
@@ -756,6 +1014,10 @@ document.addEventListener("click", (e) => {
   if (b.id === "verReglas") return verReglas();
   if (d.mapliq != null && !soloLectura()) return mapearLiquidacion(+d.mapliq);
   if (d.quitarliq != null && !soloLectura()) return quitarLiquidacion(+d.quitarliq);
+  if (d.mapfis != null && !soloLectura()) return mapearFiscal(+d.mapfis);
+  if (d.quitarfis != null && !soloLectura()) return quitarFiscal(+d.quitarfis);
+  if (d.arcanum && !soloLectura()) return traerDeArcanum();
+  if (d.diag) return abrirDiagnostico();
   if (d.ia) return pedirColumnasIA();
   if (d.conf) { const m = state.rec.matches.find((x) => x.id === d.conf); state.decisiones.confirmados.push({ banco: m.banco, libros: m.libros }); return run(); }
   if (d.rech) {
@@ -920,7 +1182,7 @@ function exportar(kind) {
   if (kind === "json") return download(base + ".json", JSON.stringify({ ...rec, decisiones: state.decisiones, mandos: state.mandos }, null, 2), "application/json");
   if (kind === "arrastre") {
     // Los ajustes bancarios se dan por asentados (se descargaron como asientos): no pasan.
-    const aceptados = rec.pendientes.filter((x) => x.tipo === "ajuste_bancario" || x.tipo === "liquidacion_tarjeta").map((x) => x.id);
+    const aceptados = rec.pendientes.filter((x) => ["ajuste_bancario", "liquidacion_tarjeta", "transferencia_propia"].includes(x.tipo)).map((x) => x.id);
     const pendientes = arrastreSiguiente(rec, aceptados);
     return download(base + "-pendientes.json", JSON.stringify({ fulgoria_pendientes: 1, periodo: rec.periodo.hasta.slice(0, 7), pendientes }, null, 2), "application/json");
   }
@@ -931,7 +1193,7 @@ function metaPapel() {
   const x = (u, en) => (u ? { u, en } : null);
   return {
     cliente: est.activo ? est.cliente?.nombre || "" : "", cuenta: est.activo ? est.cuenta?.nombre || "" : "",
-    estado: per ? ESTADO_TXT[per.estado] || per.estado : "", ajustes: state.rec.ajustes,
+    estado: per ? ESTADO_TXT[per.estado] || per.estado : "", ajustes: state.rec.ajustes, fiscal: state.fiscal,
     preparo: per && x(per.preparo, per.preparoEn), reviso: per && x(per.reviso, per.revisoEn), cerro: per && x(per.cerro, per.cerroEn),
   };
 }
@@ -966,15 +1228,16 @@ function guardarFormatoAsientos(fmt, compartir = true) {
 const AJUSTES_MUESTRA = [{ id: "A1", fecha: new Date().toISOString().slice(0, 10), concepto: "Comisión de mantenimiento", origen: ["B1"], lineas: [{ cuenta: "5.2.02 Gastos bancarios", debe: 450000, haber: 0 }, { cuenta: "1.1.2.01 Banco cuenta corriente", debe: 0, haber: 450000 }] }];
 
 function agregarFormatoAsientos() {
-  abrirModal("Formato de mi sistema contable", `<p>Exportá desde tu sistema contable —o armá— un <b>archivo de importación de asientos</b> que el sistema acepte, con uno o dos asientos, y subilo acá. Puede ser Excel, CSV o TXT (con separadores o de ancho fijo).</p>
+  abrirModal("Formato de mi sistema contable", `<p>Exportá desde tu sistema contable —o armá— un <b>archivo de importación de asientos</b> que el sistema acepte, con uno o dos asientos, y subilo acá. Puede ser Excel, CSV, TXT (con separadores o de ancho fijo) o XML.</p>
+    <p class="muted" style="font-size:12.5px">Si tu sistema importa los asientos en <b>dos archivos</b> (cabeceras y movimientos), elegí los dos juntos.</p>
     <p class="muted" style="font-size:12.5px">Fulgoria aprende la forma: columnas, orden, fechas, importes y numeración. De los datos del ejemplo no se guarda nada, salvo los valores que se repiten en todas las filas (como una sucursal o un circuito).</p>
-    <div class="modal-acciones"><label class="btn primary">Elegir el archivo de ejemplo<input type="file" id="ejemploAsientos" accept=".xlsx,.csv,.txt,.prn,.dat,.imp,.asc,.tsv" hidden /></label></div>`);
+    <div class="modal-acciones"><label class="btn primary">Elegir el archivo de ejemplo<input type="file" id="ejemploAsientos" multiple accept=".xlsx,.csv,.txt,.prn,.dat,.imp,.asc,.tsv,.xml" hidden /></label></div>`);
   $("ejemploAsientos").addEventListener("change", async (e) => {
-    const f = e.target.files[0];
-    if (!f) return;
+    const fs = [...e.target.files];
+    if (!fs.length) return;
     try {
-      const ej = await leerEjemplo(f.name, new Uint8Array(await f.arrayBuffer()));
-      editarFormatoAsientos(aprenderFormato(ej, { nombre: f.name.replace(/\.[^.]+$/, "") }), ej);
+      const ej = await leerEjemplos(await Promise.all(fs.map(async (f) => ({ nombre: f.name, bytes: new Uint8Array(await f.arrayBuffer()) }))));
+      editarFormatoAsientos(aprenderFormato(ej, { nombre: fs.length > 1 ? "Mi sistema" : fs[0].name.replace(/\.[^.]+$/, "") }), ej);
     } catch (err) { toast("No pude leer el ejemplo: " + err.message, 6000); }
   });
 }
@@ -983,7 +1246,8 @@ function editarFormatoAsientos(fmt, ej) {
   const ajustes = state.rec?.ajustes?.length ? state.rec.ajustes : AJUSTES_MUESTRA;
   const muestraDe = (i) => { for (const r of ej.rows.slice(fmt.titulos ? 1 : 0)) if (String(r[i] ?? "").trim()) return String(r[i]).trim(); return ""; };
   const opciones = (sel) => Object.entries(ROLES_ASIENTO).map(([k, t]) => `<option value="${k}"${k === sel ? " selected" : ""}>${esc(t)}</option>`).join("");
-  const filasCol = fmt.columnas.map((c, i) => `<tr><td>${esc(c.titulo || `Columna ${i + 1}`)}</td><td class="muted">${esc(muestraDe(i).slice(0, 30))}</td>
+  const parteDe = (i) => (fmt.archivo.tipo === "dos" ? `${i < fmt.archivo.corte ? "Cabecera" : "Movimientos"} · ` : fmt.archivo.tipo === "xml" ? `${fmt.columnas[i].en === "cabecera" ? "Asiento" : "Línea"} · ` : "");
+  const filasCol = fmt.columnas.map((c, i) => `<tr><td>${esc(parteDe(i) + (c.titulo || `Columna ${i + 1}`))}</td><td class="muted">${esc(muestraDe(i).slice(0, 30))}</td>
     <td><select data-rol="${i}">${opciones(c.rol)}</select> <input data-fijo="${i}" value="${esc(c.valor ?? "")}" placeholder="valor" style="width:90px${c.rol === "fijo" ? "" : ";display:none"}" /></td></tr>`).join("");
   abrirModal("Formato de mi sistema contable", `
     <label class="c-map-f wide">Nombre del sistema<input id="fmtNombre" value="${esc(fmt.nombre)}" placeholder="p. ej. el sistema del estudio" /></label>
@@ -1016,16 +1280,20 @@ function editarFormatoAsientos(fmt, ej) {
     fmt.asiento.reinicio = $("fmtReinicio").value;
     fmt.asiento.desde = Math.max(1, Number($("fmtDesde").value) || 1);
   };
-  const vista = () => {
+  const vista = (e) => {
+    // modalBody se reusa entre modales: si este ya se cerró, el escuchador se va.
+    if (!$("fmtNombre")) { $("modalBody").removeEventListener("input", vista); $("modalBody").removeEventListener("change", vista); return; }
     leer();
     try {
       const { filas } = filasAsientos(fmt, ajustes);
       const out = generarArchivo(fmt, ajustes);
       $("fmtAviso").hidden = !out.faltanCodigos.length;
       $("fmtAviso").textContent = out.faltanCodigos.length ? `Este sistema usa códigos de cuenta y estas no tienen: ${out.faltanCodigos.join(", ")}. En el modo Deportivo → Plan de cuentas escribilas como "código nombre" (p. ej. "1.1.2.01 Banco Río").` : "";
+      const decodificar = (a, bytes) => new TextDecoder(a.codificacion === "utf-8" ? "utf-8" : "windows-1252").decode(bytes);
       $("fmtVista").textContent = out.ext === "xlsx"
         ? filas.slice(0, 10).map((r) => r.map((v) => (v == null ? "" : typeof v === "object" ? v.fecha.split("-").reverse().join("/") : String(v))).join(" │ ")).join("\n")
-        : new TextDecoder(fmt.archivo.codificacion === "utf-8" ? "utf-8" : "windows-1252").decode(out.bytes).split(/\r?\n/).slice(0, 10).join("\n").replace(/\t/g, " → ");
+        : out.archivos ? out.archivos.map((x, k) => `— ${x.nombre} —\n` + (fmt.archivo.partes[k].tipo === "xlsx" ? "(Excel)" : decodificar(fmt.archivo.partes[k], x.bytes).split(/\r?\n/).slice(0, 6).join("\n").replace(/\t/g, " → "))).join("\n\n")
+        : decodificar(fmt.archivo, out.bytes).split(/\r?\n/).slice(0, out.ext === "xml" ? 24 : 10).join("\n").replace(/\t/g, " → ");
     } catch (e) { $("fmtVista").textContent = "No pude armar la vista previa: " + e.message; }
   };
   $("modalBody").addEventListener("input", vista);
@@ -1085,7 +1353,7 @@ setModo(state.modo);
 // =====================================================================================================
 // `abierto` = el mes cuyos datos están en pantalla ({ cuentaId, periodo }). Todo guardado va a ESE mes,
 // nunca al que esté eligiendo el usuario en ese momento; `gen` descarta aperturas que quedaron viejas.
-const est = { activo: false, usuario: null, clientes: [], cuentas: [], cliente: null, cuenta: null, periodo: null, per: null, anterior: null, docs: { extracto: null, mayor: null, liquidaciones: [] }, ultimo: "", timer: 0, abierto: null, gen: 0, pedidos: [] };
+const est = { activo: false, usuario: null, clientes: [], cuentas: [], cliente: null, cuenta: null, periodo: null, per: null, anterior: null, docs: { extracto: null, mayor: null, liquidaciones: [], fiscales: [] }, ultimo: "", timer: 0, abierto: null, gen: 0, pedidos: [], arcanum: false };
 const puedo = (permiso) => !est.activo || (est.permisos || []).includes(permiso);
 // Solo lectura: mes cerrado, o un rol que no puede modificar (lector).
 const soloLectura = () => est.activo && (est.per?.estado === "cerrado" || !puedo("editar"));
@@ -1111,8 +1379,9 @@ async function iniciarEstudio() {
   est.activo = true; est.usuario = r.body.usuario; est.rol = r.body.rol || "admin"; est.permisos = r.body.permisos || ["leer", "editar", "preparar", "revisar", "administrar"];
   $("cartera").hidden = false;
   $("nuevoCliente").hidden = $("nuevaCuenta").hidden = !puedo("editar");
-  if (r.body.modoUsuarios === "local" && puedo("administrar")) $("verUsuarios").hidden = false;
-  if (puedo("administrar")) $("verIA").hidden = false;
+  est.modoUsuarios = r.body.modoUsuarios;
+  if (puedo("administrar")) $("verAjustes").hidden = false;
+  srv("GET", "/arcanum/estado").then((x) => { est.arcanum = !!(x.ok && x.body.disponible); if (state.rec) renderFiscal(state.rec); });
   $("sesion").textContent = r.body.modoUsuarios === "sin_login" ? "" : `${est.usuario} · ${est.rol}`;
   $("selMes").value = new Date().toISOString().slice(0, 7);
   est.periodo = $("selMes").value;
@@ -1120,6 +1389,26 @@ async function iniciarEstudio() {
   $("dondeQueda").textContent = `Los documentos se guardan en el ${r.body.almacenamiento === "s3" ? "almacenamiento" : "servidor"} del estudio${r.body.cifrado ? ", cifrados" : ""}.`;
   await sincronizarPlantillas();
   await cargarClientes();
+  refrescarAlertas(0);
+}
+
+// ---------------- alertas: lo que necesita a alguien en toda la cartera (contador en "Tablero")
+const NIVEL_ALERTA = { rojo: "rojo", amarillo: "amarillo", info: "azul" };
+let alertasTimer = 0;
+function refrescarAlertas(ms = 1500) {
+  clearTimeout(alertasTimer);
+  alertasTimer = setTimeout(async () => {
+    const r = await srv("GET", "/alertas");
+    if (!r.ok) return;
+    est.alertas = r.body.alertas;
+    const n = est.alertas.length, rojas = est.alertas.filter((a) => a.nivel === "rojo").length;
+    $("verTablero").innerHTML = `Tablero${n ? ` <span class="c-badge${rojas ? " rojo" : ""}" title="${n} alerta${n === 1 ? "" : "s"}">${n}</span>` : ""}`;
+  }, ms);
+}
+function alertasHtml(lista) {
+  if (!lista?.length) return `<p class="muted" style="font-size:13px">Sin alertas: nada esperando a nadie.</p>`;
+  const mesTxt = (m) => new Date(m + "-15T12:00:00Z").toLocaleDateString("es-AR", { month: "short", year: "numeric", timeZone: "UTC" });
+  return `<div class="c-alertas">${lista.slice(0, 60).map((a) => `<button class="c-alerta" data-abrir="${a.clienteId}|${a.cuentaId}|${a.periodo}">${dot(NIVEL_ALERTA[a.nivel] || "amarillo")}<span><b>${esc(a.cliente)}</b> · ${esc(a.cuenta)} · ${esc(mesTxt(a.periodo))}<small>${esc(a.texto)}${a.cents ? ` · ${fmtCents(Math.abs(a.cents))}` : ""}</small></span></button>`).join("")}${lista.length > 60 ? `<p class="muted">y ${lista.length - 60} más…</p>` : ""}</div>`;
 }
 
 // Las plantillas (de banco y de mayor) son del estudio: se bajan al empezar y quedan disponibles.
@@ -1137,6 +1426,7 @@ async function sincronizarPlantillas() {
   for (const p of r.body.filter((x) => x.tipo === "mayor")) guardarPlantillaMayor(p.plantilla, false);
   for (const p of r.body.filter((x) => x.tipo === "asientos")) guardarFormatoAsientos(p.plantilla, false);
   for (const p of r.body.filter((x) => x.tipo === "liquidacion")) guardarPlantillaLiquidacion(p.plantilla, false);
+  for (const p of r.body.filter((x) => x.tipo === "fiscal")) guardarPlantillaFiscal(p.plantilla, false);
   // Las reglas del estudio son las del servidor (si alguien borró una, se borra acá también).
   lsSet(LS_REGLAS, JSON.stringify(r.body.filter((x) => x.tipo === "regla").map((x) => x.plantilla)));
 }
@@ -1163,7 +1453,7 @@ async function elegirCliente(id, cuentaId) {
 async function elegirCuenta(id) {
   est.cuenta = est.cuentas.find((c) => c.id === id) || null;
   if (est.cuenta) await abrirPeriodo();
-  else { est.gen++; est.abierto = null; est.per = null; est.docs = { extracto: null, mayor: null, liquidaciones: [] }; renderFlujo(); }
+  else { est.gen++; est.abierto = null; est.per = null; est.docs = { extracto: null, mayor: null, liquidaciones: [], fiscales: [] }; renderFlujo(); }
 }
 
 /** Abre un mes: baja sus documentos, sus decisiones y los pendientes del mes anterior, y concilia. */
@@ -1178,11 +1468,12 @@ async function abrirPeriodo() {
   if (!r.ok) { setGuardado(r.body.mensaje || "No se pudo abrir el mes", true); return; }
   const per = r.body.periodo;
   est.per = per; est.anterior = r.body.anterior;
-  est.docs = { extracto: per?.extractoDoc || null, mayor: per?.mayorDoc || null, liquidaciones: [...(per?.liquidacionesDocs || [])] };
-  state.extracto = null; state.mayor = null; state.liquidaciones = []; state.cierre = null; resetDecisiones();
+  est.docs = { extracto: per?.extractoDoc || null, mayor: per?.mayorDoc || null, liquidaciones: [...(per?.liquidacionesDocs || [])], fiscales: [...(per?.fiscalesDocs || [])] };
+  state.extracto = null; state.mayor = null; state.liquidaciones = []; state.fiscales = []; state.cierre = null; resetDecisiones();
   state.mandos = structuredClone(est.cuenta.mandos || {});
   // Arrastre automático: lo que quedó pendiente el mes anterior.
   state.arrastre = (r.body.anterior?.pendientes || []).map((m) => ({ ...m }));
+  state.otrasCuentas = r.body.otrasCuentas || [];
   try {
     const esPlanilla = (n) => /\.(xlsx|csv|txt)$/i.test(n);
     if (per?.extractoDoc) {
@@ -1192,6 +1483,7 @@ async function abrirPeriodo() {
     }
     if (per?.mayorDoc) { const d = await bajarDocumento(per.mayorDoc); const p = await filasDePlanilla(d.nombre, d.blob); cargarMayorFilas(d.nombre, p.rows, { xlsx: p.xlsx }); }
     for (const id of per?.liquidacionesDocs || []) { const d = await bajarDocumento(id); cargarLiquidacionPlanilla(d.nombre, await filasDePlanilla(d.nombre, d.blob), { docId: id }); }
+    for (const id of per?.fiscalesDocs || []) { const d = await bajarDocumento(id); cargarFiscalPlanilla(d.nombre, await filasDePlanilla(d.nombre, d.blob), { docId: id }); }
   } catch (e) { toast("No pude abrir los documentos guardados: " + e.message); }
   if (gen !== est.gen) return;
   if (per?.decisiones) state.decisiones = { manuales: [], rechazados: [], confirmados: [], ...per.decisiones };
@@ -1218,6 +1510,7 @@ async function estudioSubir(tipo, file) {
   const r = await srv("POST", "/documentos", file, { "x-tipo": tipo, "x-nombre": encodeURIComponent(file.name), "content-type": file.type || (/\.xlsx$/i.test(file.name) ? "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" : /\.(csv|txt)$/i.test(file.name) ? "text/csv" : "application/octet-stream") });
   if (!r.ok) { setGuardado(r.body.mensaje || "No se pudo subir el documento", true); return; }
   if (tipo === "liquidacion") { est.docs.liquidaciones = [...new Set([...(est.docs.liquidaciones || []), r.body.id])]; return r.body.id; }
+  if (tipo === "fiscal") { est.docs.fiscales = [...new Set([...(est.docs.fiscales || []), r.body.id])]; return r.body.id; }
   est.docs[tipo] = r.body.id;
   return r.body.id;
 }
@@ -1226,14 +1519,18 @@ async function estudioSubir(tipo, file) {
 function cuerpoGuardado() {
   const rec = state.rec;
   if (!rec || !est.abierto || !est.docs.extracto || !est.docs.mayor) return null;
-  const aceptados = rec.pendientes.filter((p) => p.tipo === "ajuste_bancario" || p.tipo === "liquidacion_tarjeta").map((p) => p.id);
+  const aceptados = rec.pendientes.filter((p) => ["ajuste_bancario", "liquidacion_tarjeta", "transferencia_propia"].includes(p.tipo)).map((p) => p.id);
   // Ids de los pendientes con el mes de origen, para que no choquen al arrastrarse varios meses.
   const pendientes = arrastreSiguiente(rec, aceptados).map((m) => ({ ...m, id: String(m.id).includes(":") ? m.id : `${est.abierto.periodo}:${m.id}` }));
   return {
-    extractoDoc: est.docs.extracto, mayorDoc: est.docs.mayor, liquidacionesDocs: est.docs.liquidaciones || [], segmento: state.extracto?.seg || 0, decisiones: state.decisiones,
+    extractoDoc: est.docs.extracto, mayorDoc: est.docs.mayor, liquidacionesDocs: est.docs.liquidaciones || [], fiscalesDocs: est.docs.fiscales || [], segmento: state.extracto?.seg || 0,
+    // Las reglas del estudio que tocaron este mes van con las decisiones: si cambian (una regla nueva o
+    // editada), el servidor devuelve a borrador un mes ya preparado o revisado, para revisarlo de nuevo.
+    decisiones: { ...state.decisiones, reglas: reglasAplicadas(rec) },
     resumen: {
       estado: rec.resumen.estado, diferenciaNoExplicada: rec.diferenciaNoExplicada, atencion: rec.bandeja.filter((t) => t.certeza !== "verde").length,
       saldos: rec.saldos, movimientosBanco: rec.resumen.movimientosBanco, emparejadosVerde: rec.resumen.emparejadosVerde, pendientes: rec.resumen.pendientes,
+      fiscal: state.fiscal ? { ok: state.fiscal.ok, soloBanco: state.fiscal.soloBanco.length, soloBancoCents: state.fiscal.soloBanco.reduce((a, b) => a + b.cents, 0), soloRegistro: state.fiscal.soloRegistro.length } : null,
     },
     pendientes,
     resultado: { papel: state.papel, ajustes: rec.ajustes },
@@ -1258,6 +1555,7 @@ async function guardarPeriodo(accion) {
   if (est.abierto !== destino) return r.ok; // mientras guardaba se abrió otro mes: no pisar su estado
   if (r.ok) {
     est.per = r.body; est.ultimo = firma;
+    refrescarAlertas();
     setGuardado(`Guardado · ${new Date().toLocaleTimeString("es-AR", { hour: "2-digit", minute: "2-digit" })}`);
     document.body.classList.toggle("solo-lectura", soloLectura());
     renderFlujo();
@@ -1339,7 +1637,7 @@ async function abrirUsuarios() {
     toast("Usuario agregado."); abrirUsuarios();
   });
 }
-$("verUsuarios").addEventListener("click", abrirUsuarios);
+
 
 // ---------------- configuración de la IA (solo admin): sin IA, IA local o IA externa
 async function abrirConfigIA() {
@@ -1427,7 +1725,66 @@ async function abrirConfigIA() {
   });
 }
 async function refrescarIA() { iaEstado.disponible = false; await iniciarIA(); if (state.extracto) renderDocs(); }
-$("verIA").addEventListener("click", abrirConfigIA);
+$("verAjustes").addEventListener("click", abrirAjustes);
+
+// ---------------- ajustes del estudio (solo admin): todo lo que antes iba en el .env
+async function abrirAjustes() {
+  const [ia, arc, av] = await Promise.all([srv("GET", "/ia/config"), srv("GET", "/arcanum/config"), srv("GET", "/avisos/config")]);
+  const origen = (o) => (o === "panel" ? "configurado acá" : o === "env" ? "desde el .env" : "");
+  const fila = (id, titulo, desc, estado, ok) => `<button class="c-ajuste" data-ajuste="${id}">${dot(ok ? "verde" : "amarillo")}<span><b>${titulo}</b><small>${desc}</small><small class="c-modo-est">${estado}</small></span><span class="chev">${ICON.chev}</span></button>`;
+  const iaV = ia.ok ? ia.body : null, arcV = arc.ok ? arc.body : null, avV = av.ok ? av.body : null;
+  abrirModal("Ajustes del estudio", `<div class="c-ajustes">
+    ${fila("ia", "IA", "Para leer bancos nuevos y sugerir qué es una leyenda.", iaV?.enUso ? `${esc(iaV.enUso.proveedor === "local" ? "IA local" : iaV.proveedores?.[iaV.enUso.proveedor]?.nombre || iaV.enUso.proveedor)} · ${esc(iaV.enUso.modelo)} · ${origen(iaV.origen)}` : "Sin IA", !!iaV?.enUso)}
+    ${fila("arcanum", "ARCANUM", "Traer Mis Retenciones de ARCA para la conciliación fiscal.", arcV?.disponible ? `Conectado a ${esc(arcV.url)} · ${origen(arcV.origen)}` : "Sin conectar: las retenciones se suben a mano", !!arcV?.disponible)}
+    ${fila("avisos", "Alertas por webhook", "Mandar cada alerta nueva y cada cambio de estado de un mes a n8n u otro sistema.", avV?.activo ? `Activo · ${esc(avV.url)} · ${origen(avV.origen)}` : "Apagado: las alertas se ven en el Tablero", !!avV?.activo)}
+    ${est.modoUsuarios === "local" ? fila("usuarios", "Usuarios", "Quién entra y con qué rol.", "", true) : ""}
+  </div><p class="muted" style="font-size:12px">Lo que se configura acá queda guardado en la base (las claves, cifradas) y manda sobre el .env.</p>`);
+  $("modalBody").querySelectorAll("[data-ajuste]").forEach((b) => b.addEventListener("click", () => {
+    const k = b.dataset.ajuste;
+    cerrarModal();
+    ({ ia: abrirConfigIA, arcanum: abrirConfigArcanum, avisos: abrirConfigAvisos, usuarios: abrirUsuarios })[k]();
+  }));
+}
+
+async function abrirConfigAvisos() {
+  const r = await srv("GET", "/avisos/config");
+  if (!r.ok) return toast(r.body.mensaje || "No pude abrir la configuración de las alertas.");
+  const v = r.body;
+  const ev = (k, t) => `<label class="c-check"><input type="checkbox" name="ev" value="${k}"${v.eventos.includes(k) ? " checked" : ""} /> ${t}</label>`;
+  abrirModal("Alertas por webhook", `<p>${v.activo ? `Activo: cada aviso va a <b>${esc(v.url)}</b> (${v.origen === "panel" ? "configurado acá" : "desde el .env"}).` : "Apagado: las alertas se ven solo en el Tablero."}</p>
+    <form class="c-form" id="avForm" autocomplete="off">
+      <label>Dirección del webhook<input name="url" value="${esc(v.url)}" placeholder="https://tu-n8n.com/webhook/fulgoria (vacía = apagado)" /></label>
+      <label>Secreto para firmar (opcional)<input name="secreto" type="password" autocomplete="new-password" placeholder="${v.secreto ? `guardado (${esc(v.secreto)}); dejalo vacío para mantenerlo` : "sin firma"}" /></label>
+      ${v.secreto && v.origen === "panel" ? `<label class="c-check"><input type="checkbox" name="quitarSecreto" /> Quitar el secreto (mandar sin firma)</label>` : ""}
+      <div><div class="muted" style="font-size:12.5px;margin-bottom:4px">Qué se manda</div>
+        ${ev("alerta.nueva", "Cada alerta nueva (diferencias, meses por revisar o sin cerrar, retenciones no informadas, pendientes viejos, respuestas del cliente)")}
+        ${ev("mes.estado", "Cada vez que un mes se prepara, se revisa, se cierra o se reabre")}</div>
+      <p class="muted" style="font-size:12px;margin:0">Fulgoria manda un POST con JSON. Con secreto, cada pedido lleva <code>X-Fulgoria-Firma: sha256=…</code> (HMAC del cuerpo) para verificarlo en n8n. ${v.puedeGuardarSecreto ? "El secreto se guarda cifrado y no se vuelve a mostrar." : "<b>Para guardar un secreto hace falta DOCS_CLAVE en el servidor.</b>"}</p>
+      <div id="avRes" class="c-nota" hidden></div>
+      <div class="modal-acciones">${v.origen === "panel" && v.hayEnv ? `<button type="button" class="btn ghost" id="avEnv">Volver al .env</button>` : ""}<button type="button" class="btn" id="avProbar">Mandar una prueba</button><button class="btn primary" type="submit">Guardar</button></div>
+    </form>`);
+  const f = $("avForm");
+  const datos = () => ({ url: f.url.value.trim(), eventos: [...f.querySelectorAll("input[name=ev]:checked")].map((x) => x.value), ...(f.secreto.value ? { secreto: f.secreto.value } : {}), ...(f.quitarSecreto?.checked ? { quitarSecreto: true } : {}) });
+  const nota = (txt, mal = false) => { const n = $("avRes"); n.hidden = false; n.textContent = txt; n.classList.toggle("bad", mal); };
+  $("avProbar").addEventListener("click", async () => {
+    if (!f.url.value.trim()) return nota("Escribí la dirección del webhook.", true);
+    nota("Mandando una prueba…");
+    const x = await srv("POST", "/avisos/probar", datos());
+    nota(x.ok ? `Llegó: el webhook respondió ${x.body.status}${x.body.firmado ? " (firmado)" : " (sin firma)"}.` : x.body.mensaje || "No llegó.", !x.ok);
+  });
+  $("avEnv")?.addEventListener("click", async () => {
+    const x = await srv("DELETE", "/avisos/config");
+    if (!x.ok) return nota(x.body.mensaje || "No pude volver al .env.", true);
+    cerrarModal(); toast("Las alertas vuelven a tomar la configuración del .env.");
+  });
+  f.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const x = await srv("PUT", "/avisos/config", datos());
+    if (!x.ok) return nota(x.body.mensaje || "No pude guardar.", true);
+    cerrarModal(); refrescarAlertas(0);
+    toast(x.body.activo ? "Alertas por webhook activas." : "Alertas por webhook apagadas.");
+  });
+}
 
 // ---------------- mandos por cuenta
 function guardarMandosCuenta() {
@@ -1486,7 +1843,16 @@ $("verTablero").addEventListener("click", async () => {
     }).join("");
     return `<tr><td><b>${esc(c.nombre)}</b><div class="muted">${esc(cu.nombre)}${cu.banco ? " · " + esc(cu.banco) : ""}</div></td>${celdas}</tr>`;
   })).join("");
-  abrirModal("Tablero de cartera", `<p>Estado de cada cuenta por mes. Tocá una celda para abrirla.</p><div class="c-tablero"><table><thead><tr><th>Cliente y cuenta</th>${meses.map((m) => `<th class="cel">${mesTxt(m)}</th>`).join("")}</tr></thead><tbody>${filas || `<tr><td colspan="${meses.length + 1}" class="vacio">Todavía no hay clientes. Creá el primero con “+ Cliente”.</td></tr>`}</tbody></table></div>`, { ancho: true });
+  const ultimos = meses.slice(-3);
+  const lista = clientes.flatMap((c) => c.cuentas.map((cu) => `<div class="c-cta"><div><b>${esc(c.nombre)}</b><div class="muted">${esc(cu.nombre)}</div></div><div class="c-cta-meses">${ultimos.map((m) => {
+    const p = cu.periodos[m];
+    const color = !p ? null : p.estado === "cerrado" ? "verde" : p.semaforo || "amarillo";
+    return `<button data-abrir="${c.id}|${cu.id}|${m}" class="${p ? "" : "vacio"}">${p ? dot(color) : ""}<span>${mesTxt(m)}</span><small>${p ? ESTADO_TXT[p.estado] : "—"}</small></button>`;
+  }).join("")}</div></div>`)).join("");
+  const al = await srv("GET", "/alertas");
+  if (al.ok) est.alertas = al.body.alertas;
+  abrirModal("Tablero de cartera", `<h3 class="c-sub">Alertas${est.alertas?.length ? ` (${est.alertas.length})` : ""}</h3>${alertasHtml(est.alertas)}
+    <h3 class="c-sub">Cartera</h3><p class="muted" style="font-size:13px">Estado de cada cuenta por mes. Tocá una celda para abrirla.</p><div class="c-cartera-lista">${lista || `<p class="vacio">Todavía no hay clientes.</p>`}</div><div class="c-tablero c-cartera-tabla"><table><thead><tr><th>Cliente y cuenta</th>${meses.map((m) => `<th class="cel">${mesTxt(m)}</th>`).join("")}</tr></thead><tbody>${filas || `<tr><td colspan="${meses.length + 1}" class="vacio">Todavía no hay clientes. Creá el primero con “+ Cliente”.</td></tr>`}</tbody></table></div>`, { ancho: true });
 });
 document.addEventListener("click", async (e) => {
   const b = e.target.closest("[data-abrir], [data-flujo]");

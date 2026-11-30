@@ -173,6 +173,55 @@ identificarlo". Antes de guardar se ve a cuántos movimientos del mes toca. Las 
 antes que las de fábrica, se guardan como texto (no como expresión regular) y en modo estudio son
 de todo el estudio (crearlas: preparador; borrarlas: revisor).
 
+Si hay IA configurada, el mismo diálogo ofrece **Sugerir con IA**: se manda solo la leyenda sin
+números (CUIT, CBU, importes y fechas quedan como `#`) y si es débito o crédito. El texto exacto se
+ve y se puede editar antes de preguntar (si quedó un nombre, se borra). La IA propone el tipo y la
+parte fija de la leyenda; el contador revisa y guarda.
+
+Cuando una regla nueva o editada toca un mes ya preparado o revisado, ese mes vuelve a borrador.
+
+## Transferencias entre cuentas del mismo cliente
+
+En modo estudio, al abrir un mes llegan los pendientes del banco de las **otras cuentas del mismo
+cliente** en ese mes. Un débito de una cuenta y el crédito de otra, por el mismo importe y a pocos
+días, se reconocen como **transferencia propia** (por ejemplo, el retiro de Mercado Pago al banco).
+La cuenta que recibe propone el asiento (Banco a la otra cuenta); la que envía queda explicada sin
+asiento, para no duplicarlo.
+
+## Conciliación fiscal
+
+Las retenciones y percepciones que cobra el banco (SIRCREB, percepciones de IVA, IIBB y Ganancias,
+impuesto ley 25.413) solo se pueden computar si el agente las informó. `src/core/fiscal.js` las
+cruza contra los registros:
+
+- **Mis Retenciones** de ARCA (exportado en CSV o Excel) o el reporte de **SIRCREB**. Se reconocen
+  por sus encabezados; si no, se indican las columnas una vez (plantilla del estudio). También se
+  pueden traer directo de ARCA con **ARCANUM** (ver `docs/ARCANUM.md`).
+- Cruce partida por partida: mismo impuesto, mismo importe, hasta 5 días. En ley 25.413 vale el
+  total o el 33 % computable. Lo que queda se compara por impuesto y mes, porque hay agentes que
+  informan un total mensual.
+- Resultado: **coinciden**; **cobradas y no informadas** (no se pueden computar: hay que
+  reclamarlas al agente); **informadas sin débito en este extracto** (otra cuenta, otro período o un
+  error del agente). Va a la pantalla, al PDF y a la hoja Fiscal del Excel.
+
+## Alertas y celular
+
+Ver `docs/ALERTAS.md`: contador en el Tablero, lista de alertas y webhook opcional (n8n). En el
+celular la conciliación entra en el ancho de la pantalla y el tablero se ve como tarjetas.
+
+## Diagnóstico anónimo
+
+Con un extracto o un mayor cargado aparece **"Descargá un diagnóstico anónimo"**
+(`src/core/diagnostico.js`). Es un JSON con la forma de lo que pasó, para mandarlo cuando algo no
+se lee o no concilia bien:
+
+- formato, tipos de celda de las primeras filas, encabezados y columnas reconocidas;
+- conteos de movimientos, clasificación y estrategias de emparejamiento;
+- estado de la conciliación y de la conciliación fiscal, y errores.
+
+No lleva importes, fechas, nombres de archivo, CUIT ni descripciones. Optativo: las leyendas que
+ninguna regla reconoció, sin números. Antes de descargarlo se ve entero.
+
 ## Liquidaciones de tarjetas
 
 El banco acredita un **neto** por liquidación (o varias juntas); la liquidación de la procesadora
@@ -228,12 +277,23 @@ planillas.
 En el plan de cuentas (modo Deportivo) cada cuenta se puede escribir como **"código nombre"**
 (`1.1.2.01 Banco Río`): cada formato toma el código o el nombre según lo que use el sistema.
 
-Limitaciones: todavía no se aprenden formatos en XML ni los que van en dos archivos (cabeceras y
-movimientos por separado).
+### XML y dos archivos
+
+- **XML** (`src/core/formato-xml.js`): del ejemplo se deduce qué elemento es el asiento y cuál la
+  línea (el que se repite con un importe), y qué campos lleva cada uno (atributos o elementos hoja,
+  también anidados como `<Importe><Debe>`). Se reconocen igual que las columnas de una planilla y se
+  genera el mismo XML: declaración y codificación, raíz, sangría y elementos autocerrados. Lo que
+  está fuera de los asientos (por ejemplo, `<Empresa>001</Empresa>`) queda fijo y se muestra antes
+  de guardar; una fecha suelta fuera de los asientos pasa a ser la del día. Sin DTD ni entidades
+  externas: un `DOCTYPE` se rechaza.
+- **Dos archivos** (cabeceras y movimientos): se eligen los dos juntos. Fulgoria reconoce cuál es la
+  cabecera y por qué columna se unen (el número de asiento), aprende cada uno con su forma (separador,
+  ancho fijo, Excel, codificación) y genera los dos con los mismos nombres, juntos en un `.zip`.
+- **Número de renglón**: una columna 1, 2, 3… que vuelve a 1 en cada asiento se reconoce y se
+  genera sola.
 
 ## Pendiente
 
-- IA también en el Extractor (hoy se ofrece en Conciliar) y para clasificar leyendas nuevas.
+- IA también en el Extractor (hoy se ofrece en Conciliar).
 - Traducciones de la pantalla de conciliación (hoy solo en español).
-- Aprender formatos de asientos en XML o en dos archivos (cabeceras + movimientos).
-- IA opcional para casos ambiguos, sobre filas ya anonimizadas, solo como sugerencia.
+- Mis Retenciones en ARCANUM (la receta y el endpoint del lado de ARCANUM).

@@ -73,7 +73,7 @@ function crearPersistencia({ dataDir, almacenamiento = "disco", s3 = {}, clave, 
   const db = new DatabaseSync(path.join(dataDir, "fulgoria.sqlite"));
   db.exec(ESQUEMA);
   // Migraciones de bases ya creadas (columnas agregadas después).
-  for (const sql of ["ALTER TABLE periodos ADD COLUMN liquidaciones_docs TEXT"]) { try { db.exec(sql); } catch { /* ya existe */ } }
+  for (const sql of ["ALTER TABLE periodos ADD COLUMN liquidaciones_docs TEXT", "ALTER TABLE periodos ADD COLUMN fiscales_docs TEXT"]) { try { db.exec(sql); } catch { /* ya existe */ } }
   const blobs = crearBlobs({ almacenamiento, dataDir, s3, clave });
   const claveSecretos = claveDesde(clave); // la misma DOCS_CLAVE cifra las claves de API guardadas
   const q = (sql) => db.prepare(sql);
@@ -84,7 +84,7 @@ function crearPersistencia({ dataDir, almacenamiento = "disco", s3 = {}, clave, 
 
   const filaPeriodo = (r) => r && ({
     id: r.id, cuentaId: r.cuenta_id, periodo: r.periodo, estado: r.estado, version: r.version,
-    extractoDoc: r.extracto_doc, mayorDoc: r.mayor_doc, liquidacionesDocs: J(r.liquidaciones_docs) || [], segmento: r.segmento,
+    extractoDoc: r.extracto_doc, mayorDoc: r.mayor_doc, liquidacionesDocs: J(r.liquidaciones_docs) || [], fiscalesDocs: J(r.fiscales_docs) || [], segmento: r.segmento,
     decisiones: J(r.decisiones), resumen: J(r.resumen), pendientes: J(r.pendientes), resultado: J(r.resultado),
     preparo: r.preparo, preparoEn: r.preparo_en, reviso: r.reviso, revisoEn: r.reviso_en, cerro: r.cerro, cerroEn: r.cerro_en,
     actualizado: r.actualizado, actualizadoPor: r.actualizado_por,
@@ -214,6 +214,7 @@ function crearPersistencia({ dataDir, almacenamiento = "disco", s3 = {}, clave, 
       return q("SELECT * FROM cuentas WHERE cliente_id = ? ORDER BY nombre COLLATE NOCASE").all(clienteId).map(filaCuenta);
     },
     cuenta(id) { return filaCuenta(q("SELECT * FROM cuentas WHERE id = ?").get(id)); },
+    cliente(id) { const c = q("SELECT * FROM clientes WHERE id = ?").get(id); return c && { id: c.id, nombre: c.nombre, cuit: c.cuit, notas: c.notas, archivado: !!c.archivado }; },
     crearCuenta(u, clienteId, { nombre, banco = null, moneda = "ARS", cbu = null, mandos = null }) {
       if (!q("SELECT 1 FROM clientes WHERE id = ?").get(clienteId)) return null;
       const id = uid(), t = ahora();
@@ -263,9 +264,17 @@ function crearPersistencia({ dataDir, almacenamiento = "disco", s3 = {}, clave, 
     periodo(cuentaId, periodo) {
       const p = filaPeriodo(q("SELECT * FROM periodos WHERE cuenta_id = ? AND periodo = ?").get(cuentaId, periodo));
       const ant = filaPeriodo(q("SELECT * FROM periodos WHERE cuenta_id = ? AND periodo = ?").get(cuentaId, mesAnterior(periodo)));
+      // Otras cuentas del mismo cliente en el mismo mes: sus movimientos del banco pendientes sirven
+      // para reconocer transferencias entre cuentas propias.
+      const cu = q("SELECT * FROM cuentas WHERE id = ?").get(cuentaId);
+      const otras = cu ? q("SELECT c.*, p.pendientes AS pend FROM cuentas c JOIN periodos p ON p.cuenta_id = c.id AND p.periodo = ? WHERE c.cliente_id = ? AND c.id <> ?").all(periodo, cu.cliente_id, cuentaId) : [];
       return {
         periodo: p || null, // null si todavía no se empezó
         anterior: ant ? { periodo: ant.periodo, estado: ant.estado, pendientes: ant.pendientes || [], saldos: ant.resumen?.saldos || null } : null,
+        otrasCuentas: otras.map((o) => ({
+          cuentaId: o.id, nombre: o.nombre, banco: o.banco, cuentaContable: J(o.mandos)?.cuentas?.banco || null,
+          pendientes: (J(o.pend) || []).filter((m) => m.lado === "banco" && Number.isInteger(m.cents)).map(({ id, fecha, cents, descripcion }) => ({ id, fecha, cents, descripcion })),
+        })),
       };
     },
     /**
@@ -284,8 +293,8 @@ function crearPersistencia({ dataDir, almacenamiento = "disco", s3 = {}, clave, 
 
       const n = p ? { ...p } : { id: uid(), cuentaId, periodo, estado: "borrador", version: 0, segmento: 0 };
       const cambiaContenido = (k) => body[k] !== undefined && JSON.stringify(body[k]) !== JSON.stringify(n[k]);
-      const contenidoCambio = ["extractoDoc", "mayorDoc", "liquidacionesDocs", "segmento", "decisiones"].some(cambiaContenido);
-      for (const k of ["extractoDoc", "mayorDoc", "liquidacionesDocs", "segmento", "decisiones", "resumen", "pendientes", "resultado"]) if (body[k] !== undefined) n[k] = body[k];
+      const contenidoCambio = ["extractoDoc", "mayorDoc", "liquidacionesDocs", "fiscalesDocs", "segmento", "decisiones"].some(cambiaContenido);
+      for (const k of ["extractoDoc", "mayorDoc", "liquidacionesDocs", "fiscalesDocs", "segmento", "decisiones", "resumen", "pendientes", "resultado"]) if (body[k] !== undefined) n[k] = body[k];
       const t = ahora();
       if (contenidoCambio && (n.estado === "preparado" || n.estado === "revisado")) {
         n.estado = "borrador"; n.preparo = n.preparoEn = n.reviso = n.revisoEn = null;
@@ -309,15 +318,15 @@ function crearPersistencia({ dataDir, almacenamiento = "disco", s3 = {}, clave, 
       } else if (accion) return { error: 400, msg: "Acción desconocida." };
       n.version = (n.version || 0) + 1;
       const s = (v) => (v == null ? null : JSON.stringify(v));
-      q(`INSERT INTO periodos (id, cuenta_id, periodo, estado, version, extracto_doc, mayor_doc, liquidaciones_docs, segmento, decisiones, resumen, pendientes, resultado,
+      q(`INSERT INTO periodos (id, cuenta_id, periodo, estado, version, extracto_doc, mayor_doc, liquidaciones_docs, fiscales_docs, segmento, decisiones, resumen, pendientes, resultado,
            preparo, preparo_en, reviso, reviso_en, cerro, cerro_en, actualizado, actualizado_por)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT (cuenta_id, periodo) DO UPDATE SET estado = excluded.estado, version = excluded.version,
-           extracto_doc = excluded.extracto_doc, mayor_doc = excluded.mayor_doc, liquidaciones_docs = excluded.liquidaciones_docs, segmento = excluded.segmento,
+           extracto_doc = excluded.extracto_doc, mayor_doc = excluded.mayor_doc, liquidaciones_docs = excluded.liquidaciones_docs, fiscales_docs = excluded.fiscales_docs, segmento = excluded.segmento,
            decisiones = excluded.decisiones, resumen = excluded.resumen, pendientes = excluded.pendientes, resultado = excluded.resultado,
            preparo = excluded.preparo, preparo_en = excluded.preparo_en, reviso = excluded.reviso, reviso_en = excluded.reviso_en,
            cerro = excluded.cerro, cerro_en = excluded.cerro_en, actualizado = excluded.actualizado, actualizado_por = excluded.actualizado_por`)
-        .run(n.id, cuentaId, periodo, n.estado, n.version, n.extractoDoc ?? null, n.mayorDoc ?? null, n.liquidacionesDocs?.length ? JSON.stringify(n.liquidacionesDocs) : null, n.segmento ?? 0,
+        .run(n.id, cuentaId, periodo, n.estado, n.version, n.extractoDoc ?? null, n.mayorDoc ?? null, n.liquidacionesDocs?.length ? JSON.stringify(n.liquidacionesDocs) : null, n.fiscalesDocs?.length ? JSON.stringify(n.fiscalesDocs) : null, n.segmento ?? 0,
           s(n.decisiones), s(n.resumen), s(n.pendientes), s(n.resultado),
           n.preparo ?? null, n.preparoEn ?? null, n.reviso ?? null, n.revisoEn ?? null, n.cerro ?? null, n.cerroEn ?? null, t, u);
       if (accion || !p || contenidoCambio) evento(u, accion || (p ? "editar" : "crear"), "periodo", n.id, { cuentaId, periodo, estado: n.estado });
@@ -338,6 +347,44 @@ function crearPersistencia({ dataDir, almacenamiento = "disco", s3 = {}, clave, 
         meses: ms,
         clientes: api.clientes().map((c) => ({ ...c, cuentas: api.cuentas(c.id).map((cu) => ({ ...cu, periodos: porCuenta.get(cu.id) || {} })) })),
       };
+    },
+
+    // ---------------- alertas: lo que necesita a alguien del estudio, en toda la cartera.
+    // Se calculan en el momento (no se guardan): cambian solas al trabajar el mes.
+    alertas({ hoy = ahora().slice(0, 10), diasPendiente = 90 } = {}) {
+      const mesActual = hoy.slice(0, 7), mesPasado = mesAnterior(mesActual);
+      const filas = q(`SELECT p.*, c.nombre AS cuenta_nombre, k.id AS cliente_id, k.nombre AS cliente_nombre FROM periodos p
+        JOIN cuentas c ON c.id = p.cuenta_id JOIN clientes k ON k.id = c.cliente_id WHERE k.archivado = 0`).all();
+      const out = [];
+      const de = (r, tipo, nivel, texto, extra = {}) => out.push({ clave: `${tipo}:${r.cuenta_id}:${r.periodo}`, tipo, nivel, texto, clienteId: r.cliente_id, cliente: r.cliente_nombre, cuentaId: r.cuenta_id, cuenta: r.cuenta_nombre, periodo: r.periodo, ...extra });
+      const ultimo = new Map();
+      for (const r of filas) {
+        if (!ultimo.has(r.cuenta_id) || ultimo.get(r.cuenta_id).periodo < r.periodo) ultimo.set(r.cuenta_id, r);
+        if (r.estado === "cerrado") continue;
+        const res = J(r.resumen) || {};
+        if (res.diferenciaNoExplicada) de(r, "diferencia", "rojo", "Diferencia no explicada", { cents: res.diferenciaNoExplicada });
+        if (r.estado === "preparado") de(r, "por_revisar", "amarillo", `Preparado${r.preparo ? ` por ${r.preparo}` : ""}: falta revisar`);
+        if (r.periodo < mesPasado) de(r, "sin_cerrar", "amarillo", `Sigue ${r.estado === "borrador" ? "en borrador" : r.estado === "preparado" ? "preparado" : "revisado"}: falta cerrarlo`);
+        if (res.fiscal?.soloBanco) de(r, "fiscal", "amarillo", `${res.fiscal.soloBanco === 1 ? "1 retención o percepción cobrada y no informada" : `${res.fiscal.soloBanco} retenciones o percepciones cobradas y no informadas`}`, { cents: res.fiscal.soloBancoCents ?? null });
+      }
+      // Pendientes viejos: en el último mes de cada cuenta, lo que lleva más de N días sin resolverse.
+      for (const r of ultimo.values()) {
+        const fin = `${r.periodo}-28`, limite = new Date(Date.parse(fin) - diasPendiente * 86400e3).toISOString().slice(0, 10);
+        const viejos = (J(r.pendientes) || []).filter((m) => m.fecha && m.fecha < limite);
+        if (viejos.length) de(r, "pendientes_viejos", "amarillo", `${viejos.length === 1 ? "1 partida pendiente" : `${viejos.length} partidas pendientes`} de hace más de ${diasPendiente} días`, { cents: viejos.reduce((s, m) => s + (m.cents || 0), 0) });
+      }
+      // Respuestas del cliente que llegaron después de la última vez que se trabajó el mes.
+      const porMes = new Map(filas.map((r) => [`${r.cuenta_id}|${r.periodo}`, r]));
+      const peds = q(`SELECT p.*, c.nombre AS cuenta_nombre, k.id AS cliente_id, k.nombre AS cliente_nombre FROM pedidos p
+        JOIN cuentas c ON c.id = p.cuenta_id JOIN clientes k ON k.id = c.cliente_id WHERE p.anulado = 0 AND p.respondido IS NOT NULL AND k.archivado = 0`).all();
+      for (const pd of peds) {
+        const per = porMes.get(`${pd.cuenta_id}|${pd.periodo}`);
+        if (per && (per.estado === "cerrado" || (per.actualizado && per.actualizado >= pd.respondido))) continue;
+        const n = Object.keys(J(pd.respuestas) || {}).length;
+        de(pd, "respuesta_cliente", "info", `El cliente respondió ${n === 1 ? "1 partida" : `${n} partidas`}`, { clave: `respuesta_cliente:${pd.id}:${pd.respondido}`, fecha: pd.respondido });
+      }
+      const orden = { rojo: 0, amarillo: 1, info: 2 };
+      return out.sort((a, b) => orden[a.nivel] - orden[b.nivel] || (b.periodo > a.periodo ? 1 : b.periodo < a.periodo ? -1 : 0) || a.cliente.localeCompare(b.cliente));
     },
 
     // ---------------- plantillas compartidas (banco = Extractor, mayor = Conciliar)
