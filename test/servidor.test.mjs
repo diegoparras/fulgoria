@@ -387,13 +387,14 @@ test("ARCANUM: el admin lo configura (clave cifrada que no vuelve) y trae Mis Re
     res.setHeader("content-type", "application/json");
     if (req.url === "/api/health") return res.end(JSON.stringify({ ok: true, version: "9.9.9" }));
     if (req.headers["x-api-key"] !== "clave-arcanum-1234") { res.statusCode = 401; return res.end("{}"); }
-    if (req.url.startsWith("/api/mis-retenciones/30712345671?")) return res.end(JSON.stringify({ retenciones: [{ fecha: "2026-06-05", impuesto: "IVA", regimen: "Percepción IVA", importe: 1500, cuitAgente: "30500010912" }] }));
+    if (req.url.startsWith("/api/mis-retenciones/30712345671?")) return res.end(JSON.stringify({ ok: true, retenciones: [{ fecha: "2026-06-05", impuesto: "767 - SICORE - IVA", regimen: "Percepción IVA", importe: 1500, cuitAgente: "30314159264" }], cobertura: { cubre: req.url.includes("2026-06-01"), faltan: [{ desde: "2026-07-01", hasta: "2026-07-31" }], enCurso: null, ultimaCorrida: { corrida: 4, estado: "error", error: "paso 13: timeout" }, credencial: true, extra: "<script>" } }));
+    if (req.method === "POST" && req.url === "/api/mis-retenciones/30712345671/sincronizar") { res.statusCode = 202; return res.end(JSON.stringify({ ok: true, corrida: { id: 12 } })); }
     res.statusCode = 404; res.end("{}");
   }).listen(0);
   const url = `http://127.0.0.1:${falso.address().port}`;
   try {
     assert.equal((await api("GET", "/arcanum/estado")).body.disponible, false);
-    assert.equal((await api("PUT", "/arcanum/config", { url, representante: "20-11111111-1" })).status, 400); // CUIT inválido
+    assert.equal((await api("PUT", "/arcanum/config", { url: "ftp://x", apiKey: "k" })).status, 400); // dirección inválida
     const pr = await api("POST", "/arcanum/probar", { url, apiKey: "clave-arcanum-1234" });
     assert.equal(pr.body.version, "9.9.9");
     const g = await api("PUT", "/arcanum/config", { url, representante: "", apiKey: "clave-arcanum-1234" });
@@ -404,14 +405,23 @@ test("ARCANUM: el admin lo configura (clave cifrada que no vuelve) y trae Mis Re
     // Cliente sin CUIT → mensaje claro; con CUIT → las retenciones.
     const cl = (await api("POST", "/clientes", { nombre: "Fiscal SA" })).body;
     const cu = (await api("POST", `/clientes/${cl.id}/cuentas`, { nombre: "Banco" })).body;
-    const sin = await api("POST", `/cuentas/${cu.id}/arcanum/retenciones`, { desde: "2026-06-01", hasta: "2026-06-30" });
-    assert.equal(sin.status, 400);
-    assert.match(sin.body.mensaje, /CUIT/);
+    const sinCuit = await api("POST", `/cuentas/${cu.id}/arcanum/retenciones`, { desde: "2026-06-01", hasta: "2026-06-30" });
+    assert.equal(sinCuit.status, 400);
+    assert.match(sinCuit.body.mensaje, /CUIT/);
     await api("PATCH", `/clientes/${cl.id}`, { cuit: "30-71234567-1" });
     const r = await api("POST", `/cuentas/${cu.id}/arcanum/retenciones`, { desde: "2026-06-01", hasta: "2026-06-30" });
     assert.equal(r.status, 200, JSON.stringify(r.body));
     assert.equal(r.body.retenciones.length, 1);
+    assert.equal(r.body.cobertura.cubre, true);
+    assert.ok(!("extra" in r.body.cobertura)); // solo lo que la pantalla usa
     assert.ok(vistos.some((v) => v.url === "/api/mis-retenciones/30712345671?desde=2026-06-01&hasta=2026-06-30" && v.key === "clave-arcanum-1234"));
+    // Un mes que ARCANUM no bajó: lo dice, con la última corrida, y se le puede pedir que lo baje.
+    const jul = await api("POST", `/cuentas/${cu.id}/arcanum/retenciones`, { desde: "2026-07-01", hasta: "2026-07-31" });
+    assert.equal(jul.body.cobertura.cubre, false);
+    assert.deepEqual(jul.body.cobertura.ultimaCorrida, { corrida: 4, estado: "error", error: "paso 13: timeout" });
+    const sin = await api("POST", `/cuentas/${cu.id}/arcanum/sincronizar`, { desde: "2026-07-01", hasta: "2026-07-31" });
+    assert.equal(sin.status, 200, JSON.stringify(sin.body));
+    assert.equal(sin.body.corrida, 12);
     // Una versión de ARCANUM sin el endpoint: se dice qué hacer.
     await api("PATCH", `/clientes/${cl.id}`, { cuit: "20-12345678-6" });
     const no = await api("POST", `/cuentas/${cu.id}/arcanum/retenciones`, { desde: "2026-06-01", hasta: "2026-06-30" });

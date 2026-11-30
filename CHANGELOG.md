@@ -14,8 +14,10 @@ seccion aca: sin ella el CI no publica la imagen.
   columnas una vez). Resultado por impuesto: lo que coincide, lo cobrado y no informado (no se puede
   computar: hay que reclamarlo) y lo informado que no esta en el extracto. Va tambien al papel de
   trabajo (PDF y hoja Fiscal del Excel).
-- **ARCANUM**: con la conexion configurada (Conciliar -> ARCANUM, o el .env), cada mes trae Mis
-  Retenciones directo de ARCA para el CUIT del cliente, y lo guarda como evidencia. Solo lectura.
+- **ARCANUM** (2.5.0 o superior): con la conexion configurada (Conciliar -> Ajustes -> ARCANUM, o el
+  .env), cada mes trae Mis Retenciones de ARCA para el CUIT del cliente y lo guarda como evidencia.
+  Si ARCANUM todavia no bajo el mes, Fulgoria ofrece "Bajarlo ahora": ARCANUM entra a ARCA con su
+  robot y a los pocos minutos se vuelve a traer. En ARCA solo se consulta.
 - **Transferencias entre cuentas del mismo cliente**: un debito de una cuenta y el credito de otra
   (por ejemplo, Mercado Pago al banco) se reconocen solos; el asiento se propone una sola vez.
 - **Alertas**: contador en el Tablero y lista de lo que espera a alguien (diferencias, meses por

@@ -321,6 +321,15 @@ function crearApi(p, { maxDocMB = 25, usuario = () => ({ u: "local", rol: "admin
       p.evento(u(req), "consultar", "arcanum", cu.id, { desde: req.body?.desde, hasta: req.body?.hasta, cantidad: out.retenciones.length });
       return { ...out, cuit: String(cl.cuit).replace(/\D/g, ""), cliente: cl.nombre };
     }));
+    // Pedirle a ARCANUM que baje el período de ARCA (si todavía no lo tiene): tarda unos minutos.
+    r.post("/cuentas/:id/arcanum/sincronizar", idOk, exige("editar"), express.json({ limit: "4kb" }), conError(async (req) => {
+      const cu = p.cuenta(req.params.id);
+      if (!cu) throw Object.assign(new Error("No existe la cuenta."), { status: 404 });
+      const cl = p.cliente(cu.clienteId);
+      const out = await arcanum.sincronizar({ cuit: cl?.cuit, desde: String(req.body?.desde || ""), hasta: String(req.body?.hasta || "") });
+      p.evento(u(req), "sincronizar", "arcanum", cu.id, { desde: req.body?.desde, hasta: req.body?.hasta, corrida: out.corrida });
+      return out;
+    }));
   }
 
   // ---------------- usuarios (solo modo standalone: en federado los administra Lockatus)

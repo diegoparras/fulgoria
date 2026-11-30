@@ -8,12 +8,12 @@ const B = (id, fecha, cents, descripcion) => makeMov({ id, lado: "banco", fecha,
 const misRetenciones = [
   ["Mis Retenciones - Consulta"],
   ["CUIT Agente", "Denominación Agente", "Impuesto", "Régimen", "Fecha Retención/Percepción", "Número Certificado", "Importe Retenido/Percibido"],
-  ["30500010912", "BANCO DEL RIO SA", "IVA", "Percepción IVA RG 2408", "05/06/2026", "000123", "1.500,00"],
-  ["30500010912", "BANCO DEL RIO SA", "Impuesto sobre los débitos y créditos", "Ley 25413", "10/06/2026", "", "198,00"],
+  ["30314159264", "BANCO DEL RIO SA", "IVA", "Percepción IVA RG 2408", "05/06/2026", "000123", "1.500,00"],
+  ["30314159264", "BANCO DEL RIO SA", "Impuesto sobre los débitos y créditos", "Ley 25413", "10/06/2026", "", "198,00"],
   ["30999999991", "OTRO AGENTE SA", "Ganancias", "Retención Ganancias RG 830", "20/06/2026", "000999", "4.000,00"],
   ["", "", "", "", "", "Total", "5.698,00"],
 ];
-const sircreb = [["SIRCREB - Recaudaciones bancarias"], ["Fecha", "CUIT Entidad", "Entidad", "Importe recaudado"], ["03/06/2026", "30500010912", "Banco del Río", "800,00"], ["17/06/2026", "30500010912", "Banco del Río", "650,00"]];
+const sircreb = [["SIRCREB - Recaudaciones bancarias"], ["Fecha", "CUIT Entidad", "Entidad", "Importe recaudado"], ["03/06/2026", "30314159264", "Banco del Río", "800,00"], ["17/06/2026", "30314159264", "Banco del Río", "650,00"]];
 
 test("impuesto desde el texto", () => {
   assert.equal(impuestoDe("Percepción IVA RG 2408"), "IVA");

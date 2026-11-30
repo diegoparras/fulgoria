@@ -503,9 +503,12 @@ async function traerDeArcanum() {
     });
   }
   const periodo = est.abierto.periodo, desde = `${periodo}-01`, hasta = finDeMes(desde);
-  toast("Pidiendo Mis Retenciones a ARCA vía ARCANUM…");
+  toast("Pidiendo Mis Retenciones a ARCANUM…");
   const r = await srv("POST", `/cuentas/${est.cuenta.id}/arcanum/retenciones`, { desde, hasta });
-  if (!r.ok) return toast(r.body?.mensaje || "ARCANUM no respondió.");
+  if (!r.ok) return toast(r.body?.mensaje || "ARCANUM no respondió.", 7000);
+  // ARCANUM dice qué parte del mes ya bajó de ARCA. Si no está todo, no se importa a medias.
+  const cob = r.body.cobertura;
+  if (cob && !cob.cubre) return arcanumSinElMes(periodo, desde, hasta, cob);
   const regs = registrosDeArcanum(r.body);
   // Se guarda como un archivo más del mes (queda la evidencia de lo que ARCA informó ese día).
   const imp = (c) => (c / 100).toFixed(2).replace(".", ",");
@@ -517,6 +520,22 @@ async function traerDeArcanum() {
   await cargarPlanilla(new File([csv], nombre, { type: "text/csv" }), { tipo: "fiscal" });
   run();
   toast(regs.length ? `ARCA informa ${regs.length === 1 ? "1 retención o percepción" : `${regs.length} retenciones y percepciones`} en ${periodo}.` : `ARCA no tiene retenciones ni percepciones informadas en ${periodo}.`);
+}
+
+/** ARCANUM todavía no tiene el mes: ofrecer que lo baje de ARCA (o decir que ya lo está bajando). */
+function arcanumSinElMes(periodo, desde, hasta, cob) {
+  if (cob.enCurso) return toast(`ARCANUM está bajando Mis Retenciones de ARCA (corrida ${cob.enCurso.corrida || "en curso"}). Volvé a tocar "Traer de ARCA" en unos minutos.`, 7000);
+  const fallo = cob.ultimaCorrida?.estado === "error" && cob.ultimaCorrida.error;
+  abrirModal("ARCANUM todavía no tiene este mes", `<p>ARCANUM no bajó de ARCA ${cob.faltan?.length && (cob.faltan[0].desde !== desde || cob.faltan[0].hasta !== hasta) ? "todo " : ""}${esc(periodo)}. Puede entrar a ARCA con su robot y bajarlo ahora: tarda unos minutos, y si ARCA pide un captcha alguien lo resuelve desde ARCANUM.</p>
+    ${fallo ? `<p class="c-aviso">La última vez falló: ${esc(cob.ultimaCorrida.error)}</p>` : ""}
+    ${cob.credencial === false ? `<p class="c-aviso">ARCANUM no tiene la clave fiscal de este cliente: cargala primero en ARCANUM (Mis Comprobantes → credencial del CUIT).</p>` : ""}
+    <div class="modal-acciones"><button class="btn primary" id="arcBajar"${cob.credencial === false ? " disabled" : ""}>Bajarlo ahora</button></div>`);
+  $("arcBajar").addEventListener("click", async () => {
+    $("arcBajar").disabled = true;
+    const x = await srv("POST", `/cuentas/${est.cuenta.id}/arcanum/sincronizar`, { desde, hasta });
+    cerrarModal();
+    toast(x.ok ? `ARCANUM está entrando a ARCA${x.body.corrida ? ` (corrida ${x.body.corrida})` : ""}. En unos minutos volvé a tocar "Traer de ARCA".` : x.body?.mensaje || "ARCANUM no pudo empezar.", 8000);
+  });
 }
 
 function renderFiscal(rec) {
@@ -556,13 +575,12 @@ async function abrirConfigArcanum() {
     <form class="c-form" id="arcForm" autocomplete="off">
       <label>Dirección de ARCANUM<input name="url" value="${esc(v.url)}" placeholder="https://arcanum.tu-estudio.com" required /></label>
       <label>Clave de API de ARCANUM<input name="apiKey" type="password" autocomplete="new-password" placeholder="${v.clave ? `guardada (${esc(v.clave)}); dejala vacía para mantenerla` : "pegala acá"}" /></label>
-      <label>CUIT representante (opcional)<input name="representante" value="${esc(v.representante)}" placeholder="el del estudio, si consulta con delegación" /></label>
-      <p class="muted" style="font-size:12px;margin:0">Fulgoria solo lee: le pide a ARCANUM las retenciones y percepciones informadas para el CUIT del cliente en el mes abierto. ${v.puedeGuardarClave ? "La clave se guarda cifrada y no se vuelve a mostrar." : "<b>Para guardar una clave hace falta DOCS_CLAVE en el servidor.</b>"}</p>
+      <p class="muted" style="font-size:12px;margin:0">Fulgoria le pide a ARCANUM (2.5.0 o superior) las retenciones y percepciones informadas para el CUIT del cliente en el mes abierto; si ARCANUM no las bajó todavía, le pide que entre a ARCA a buscarlas. ARCANUM entra con la clave fiscal que tiene cargada para ese CUIT y en ARCA solo consulta. La clave de API de ARCANUM necesita rol operador (con los CUIT de los clientes) o admin para eso; con lectura solo se puede leer lo ya bajado. ${v.puedeGuardarClave ? "La clave se guarda cifrada y no se vuelve a mostrar." : "<b>Para guardar una clave hace falta DOCS_CLAVE en el servidor.</b>"}</p>
       <div id="arcRes" class="c-nota" hidden></div>
       <div class="modal-acciones">${v.origen === "panel" ? `<button type="button" class="btn ghost" id="arcQuitar">Desconectar</button>` : ""}<button type="button" class="btn" id="arcProbar">Probar</button><button class="btn primary" type="submit">Guardar</button></div>
     </form>`);
   const f = $("arcForm");
-  const datos = () => ({ url: f.url.value.trim(), representante: f.representante.value.trim(), ...(f.apiKey.value ? { apiKey: f.apiKey.value } : {}) });
+  const datos = () => ({ url: f.url.value.trim(), ...(f.apiKey.value ? { apiKey: f.apiKey.value } : {}) });
   const nota = (txt, mal = false) => { const n = $("arcRes"); n.hidden = false; n.textContent = txt; n.classList.toggle("bad", mal); };
   $("arcProbar").addEventListener("click", async () => {
     nota("Probando…");
