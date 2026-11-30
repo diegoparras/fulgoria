@@ -119,9 +119,9 @@ export function papelToPdf(p, extra = {}) {
     doc.linea(X0, y, X1, y, { color: LINEA }); y += 11;
     for (const v of Object.values(fz.porImpuesto)) {
       lugar(13);
-      doc.texto(K.imp, y, v.nombre + (v.totalCoincide ? " (coincide el total del mes)" : ""), { size: 8.5 });
-      doc.texto(K.b, y, fmtCents(v.banco), { size: 8.5, alinear: "der" }); doc.texto(K.r, y, fmtCents(v.registro), { size: 8.5, alinear: "der" });
-      doc.texto(K.d, y, fmtCents(v.diferencia), { size: 8.5, alinear: "der", color: v.diferencia && !v.totalCoincide ? ROJO : undefined }); y += 13;
+      doc.texto(K.imp, y, v.nombre + (v.totalCoincide ? " (coincide el total del mes)" : v.sinRegistro ? " (sin registro para controlar)" : ""), { size: 8.5 });
+      doc.texto(K.b, y, fmtCents(v.banco), { size: 8.5, alinear: "der" }); doc.texto(K.r, y, v.sinRegistro ? "—" : fmtCents(v.registro), { size: 8.5, alinear: "der" });
+      doc.texto(K.d, y, v.sinRegistro ? "—" : fmtCents(v.diferencia), { size: 8.5, alinear: "der", color: v.diferencia && !v.totalCoincide ? ROJO : undefined }); y += 13;
     }
     const lista = (titulo, items, texto) => {
       if (!items.length) return;
@@ -137,6 +137,8 @@ export function papelToPdf(p, extra = {}) {
       }
     };
     lista("Cobradas por el banco que no figuran en el registro (no se pueden computar: reclamar al agente)", fz.soloBanco, (i) => `${IMP_TXT[i.impuesto] || i.impuesto} · ${i.descripcion}`);
+    lista("Cobradas por el banco sin registro para controlarlas (Mis Retenciones no informa IIBB ni la ley 25.413)", fz.sinControl || [], (i) => `${IMP_TXT[i.impuesto] || i.impuesto} · ${i.descripcion}`);
+    lista("Informadas por otros agentes (clientes o proveedores): no pasan por el banco", fz.otrosAgentes || [], (i) => `${IMP_TXT[i.impuesto] || i.impuesto}${i.agente ? ` · ${i.agente}` : i.agenteCuit ? ` · ${i.agenteCuit}` : ""}${i.certificado ? ` · cert. ${i.certificado}` : ""}`);
     lista("Figuran en el registro y no están en este extracto (otra cuenta, otro período o error del agente)", fz.soloRegistro, (i) => `${IMP_TXT[i.impuesto] || i.impuesto}${i.agente ? ` · ${i.agente}` : ""}${i.certificado ? ` · cert. ${i.certificado}` : ""}`);
     lugar(14); y += 2;
     doc.texto(X0, y, `Coinciden partida por partida: ${fz.coinciden.length}${fz.fuentes?.length ? ` · registros: ${fz.fuentes.join(", ")}` : ""}`, { size: 8, color: GRIS }); y += 12;
@@ -202,12 +204,14 @@ export function papelToHojas(p, extra = {}) {
   if (fz) {
     const g = [[B("Conciliación fiscal: retenciones y percepciones")], [fz.ok ? "Sin diferencias" : "Con diferencias"], []];
     g.push([B("Impuesto"), B("Cobró el banco"), B("Figura en el registro"), B("Diferencia"), B("Nota")]);
-    for (const v of Object.values(fz.porImpuesto)) g.push([v.nombre, pesos(v.banco), pesos(v.registro), pesos(v.diferencia), v.totalCoincide ? "coincide el total del mes" : null]);
+    for (const v of Object.values(fz.porImpuesto)) g.push([v.nombre, pesos(v.banco), v.sinRegistro ? null : pesos(v.registro), v.sinRegistro ? null : pesos(v.diferencia), v.totalCoincide ? "coincide el total del mes" : v.sinRegistro ? "sin registro para controlar" : null]);
     g.push([]);
     g.push([B("Detalle"), null, null, null, null, null, null]);
     g.push([B("Resultado"), B("Impuesto"), B("Fecha"), B("Importe"), B("Descripción / agente"), B("Certificado"), B("Origen")]);
     for (const c of fz.coinciden) g.push(["Coincide", IMP_TXT[c.banco.impuesto], { fecha: c.banco.fecha }, pesos(c.banco.cents), `${c.banco.descripcion}${c.registro.agente ? ` · ${c.registro.agente}` : ""}`, c.registro.certificado || null, evid(c.banco.evidencia) || null]);
     for (const i of fz.soloBanco) g.push(["Solo en el banco (reclamar)", IMP_TXT[i.impuesto], { fecha: i.fecha }, pesos(i.cents), i.descripcion, null, evid(i.evidencia) || null]);
+    for (const i of fz.sinControl || []) g.push(["Sin registro para controlar", IMP_TXT[i.impuesto], { fecha: i.fecha }, pesos(i.cents), i.descripcion, null, evid(i.evidencia) || null]);
+    for (const i of fz.otrosAgentes || []) g.push(["Otro agente (no pasa por el banco)", IMP_TXT[i.impuesto], { fecha: i.fecha }, pesos(i.cents), i.agente || i.agenteCuit || null, i.certificado || null, evid(i.evidencia) || null]);
     for (const i of fz.soloRegistro) g.push(["Solo en el registro", IMP_TXT[i.impuesto], { fecha: i.fecha }, pesos(i.cents), i.agente || null, i.certificado || null, evid(i.evidencia) || null]);
     hojas.push({ nombre: "Fiscal", filas: g, anchos: [26, 26, 12, 16, 50, 16, 24] });
   }

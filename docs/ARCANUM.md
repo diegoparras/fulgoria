@@ -37,6 +37,18 @@ ARCANUM_API_KEY=…
    captcha, alguien lo resuelve desde la vista en vivo de ARCANUM. Si la última vez falló, Fulgoria
    muestra por qué.
 
+## Qué se cruza con el banco
+
+- **Por código de impuesto**: ARCANUM 2.6 trae los datos de la API de ARCA, con el impuesto como
+  código. 30, 216 y 767 (SICORE) son IVA; 10, 11, 217, 218 y 787 son Ganancias.
+- **Anulaciones**: llegan en negativo y restan.
+- **Lo que Mis Retenciones no informa**: Ingresos Brutos (provincial: con SIRCREB) y la ley 25.413.
+  Lo que el banco cobró de esos impuestos queda "sin registro para controlar", no "a reclamar".
+- **Otros agentes**: lo que retuvo un cliente o percibió un proveedor no pasa por el banco. Se
+  cruzan con el extracto los registros de agentes que son bancos (los que coincidieron con algún
+  débito, o con "banco" en el nombre). Si no se puede saber, las retenciones van aparte y las
+  percepciones se cruzan. Lo de otros agentes se muestra aparte y va al papel de trabajo.
+
 ## Contrato (ARCANUM 2.5.0)
 
 ```

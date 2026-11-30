@@ -438,7 +438,7 @@ function cargarFiscalPlanilla(name, p, { archivo = null, docId = null, lectura =
   try {
     const rec = lectura || reconocerPlantillaFiscal(p.rows, plantillasFiscal());
     const origen = rec?.plantilla?.origen || (/sircreb/i.test(name) ? "sircreb" : "arca");
-    x.data = leerRegistrosFiscales(p.rows, rec ? { headerRow: rec.headerRow, map: rec.map, doc: name, origen } : { doc: name, origen });
+    x.data = leerRegistrosFiscales(p.rows, rec ? { headerRow: rec.headerRow, map: rec.map, doc: name, origen, signoTalCual: x.arcanum } : { doc: name, origen, signoTalCual: x.arcanum });
     x.plantilla = rec?.plantilla?.nombre || null;
     if (!x.data.registros.length && !x.arcanum) x.error = "No encontré retenciones ni percepciones con fecha e importe en la planilla.";
   } catch (e) { x.error = e.message; }
@@ -538,6 +538,17 @@ function arcanumSinElMes(periodo, desde, hasta, cob) {
   });
 }
 
+/** Por qué no se controló lo que el banco cobró de un impuesto sin registro (Mis Retenciones no informa todo). */
+function motivoSinControl(lista) {
+  const k = new Set(lista.map((b) => b.impuesto));
+  const partes = [];
+  if (k.has("IIBB")) partes.push("Ingresos Brutos: Mis Retenciones no lo informa (es provincial); subí el reporte de SIRCREB para controlarlo");
+  if (k.has("LEY25413")) partes.push("Ley 25.413 (débitos y créditos): ARCA no la informa en Mis Retenciones; el pago a cuenta se controla con el resumen del banco");
+  for (const x of k) if (!["IIBB", "LEY25413"].includes(x)) partes.push(`${IMPUESTOS[x] || x}: no hay registro cargado`);
+  const total = lista.reduce((s, b) => s + b.signo * b.cents, 0);
+  return `${partes.join(". ")}. Total cobrado sin controlar: ${fmtCents(total)}.`;
+}
+
 function renderFiscal(rec) {
   const el = $("fiscal");
   if (!el) return;
@@ -553,7 +564,7 @@ function renderFiscal(rec) {
       <div class="c-card-body"><div class="c-nota">Para saber si se pueden computar, comparalas con lo que el agente informó: soltá <b>Mis Retenciones</b> (ARCA → Mis Retenciones → exportar) o el reporte de <b>SIRCREB</b>${puedeArcanum ? ", o traelas directo de ARCA con ARCANUM" : est.activo && !est.arcanum && puedo("administrar") ? ". También se pueden traer directo de ARCA si configurás ARCANUM (Ajustes → ARCANUM, arriba)" : ""}.</div></div></details>`;
     return;
   }
-  const filas = Object.values(fz.porImpuesto).map((v) => `<tr><td>${esc(v.nombre)}${v.totalCoincide ? ` <span class="muted">· coincide el total del mes</span>` : ""}</td><td class="num">${fmtCents(v.banco)}</td><td class="num">${fmtCents(v.registro)}</td><td class="num${v.diferencia && !v.totalCoincide ? " bad" : ""}">${fmtCents(v.diferencia)}</td></tr>`).join("");
+  const filas = Object.values(fz.porImpuesto).map((v) => `<tr><td>${esc(v.nombre)}${v.totalCoincide ? ` <span class="muted">· coincide el total del mes</span>` : ""}${v.sinRegistro ? ` <span class="muted">· sin registro para controlar</span>` : ""}</td><td class="num">${fmtCents(v.banco)}</td><td class="num">${v.sinRegistro ? "—" : fmtCents(v.registro)}</td><td class="num${v.diferencia && !v.totalCoincide ? " bad" : ""}">${v.sinRegistro ? "—" : fmtCents(v.diferencia)}</td></tr>`).join("");
   const item = (i, why) => `<div class="c-item"><span class="f">${fmtISO(i.fecha)}</span><span class="d">${esc(why)}</span><span class="i">${fmtCents(i.cents)}</span></div>`;
   const soloB = fz.soloBanco.map((i) => item(i, `${IMPUESTOS[i.impuesto]} · ${i.descripcion}`)).join("");
   const soloR = fz.soloRegistro.map((i) => item(i, `${IMPUESTOS[i.impuesto]}${i.agente ? ` · ${i.agente}` : ""}${i.certificado ? ` · cert. ${i.certificado}` : ""}`)).join("");
@@ -563,6 +574,8 @@ function renderFiscal(rec) {
       <div class="c-tablero"><table><thead><tr><th>Impuesto</th><th class="num">Cobró el banco</th><th class="num">Informado</th><th class="num">Diferencia</th></tr></thead><tbody>${filas}</tbody></table></div>
       ${soloB ? `<div class="c-nota"><b>Cobradas por el banco y no informadas.</b> Así no se pueden computar: pedile al agente (el banco) que las informe o la constancia.</div>${soloB}` : ""}
       ${soloR ? `<div class="c-nota"><b>Informadas y sin débito en este extracto.</b> Puede ser otra cuenta del cliente, otro período, o un error del agente.</div>${soloR}` : ""}
+      ${fz.otrosAgentes?.length ? `<div class="c-nota"><b>Informadas por otros agentes: ${fz.otrosAgentes.length === 1 ? "1 registro" : `${fz.otrosAgentes.length} registros`}, ${fmtCents(fz.otrosAgentes.reduce((a, r) => a + r.cents, 0))}.</b> Las retuvo un cliente al pagar o las percibió un proveedor: no pasan por el banco, así que no se cruzan con este extracto. Están en ${esc(fz.fuentes.join(", "))} y en el papel de trabajo.</div>` : ""}
+      ${fz.sinControl?.length ? `<div class="c-nota"><b>Sin registro para controlar.</b> ${esc(motivoSinControl(fz.sinControl))}</div>` : ""}
       <div class="c-nota">Coinciden partida por partida: ${fz.coinciden.length}${fz.coincidenPorTotal.length ? ` · por total del mes: ${esc(fz.coincidenPorTotal.map((k) => IMPUESTOS[k]).join(", "))}` : ""}. Registros: ${esc(fz.fuentes.join(", "))}.</div>
     </div></details>`;
 }

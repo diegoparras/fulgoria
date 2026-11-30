@@ -2,7 +2,7 @@
 // Retenciones de ARCA y SIRCREB.
 import test from "node:test";
 import assert from "node:assert/strict";
-import { leerRegistrosFiscales, detectarColumnasFiscal, conciliarFiscal, impuestoDe, classifyAll, makeMov, clasificarPlanilla } from "../src/core/index.js";
+import { leerRegistrosFiscales, detectarColumnasFiscal, conciliarFiscal, impuestoDe, classifyAll, makeMov, clasificarPlanilla, registrosDeArcanum } from "../src/core/index.js";
 
 const B = (id, fecha, cents, descripcion) => makeMov({ id, lado: "banco", fecha, cents, descripcion });
 const misRetenciones = [
@@ -46,7 +46,9 @@ test("cruce: coinciden, solo banco (reclamar) y solo registro", () => {
   const r = conciliarFiscal({ banco, clasificacion, registros, periodo: { desde: "2026-06-01", hasta: "2026-06-30" } });
   assert.deepEqual(r.coinciden.map((c) => c.banco.id).sort(), ["B1", "B2", "B3"]);
   assert.deepEqual(r.soloBanco.map((b) => b.id).sort(), ["B4", "B5"]);
-  assert.deepEqual(r.soloRegistro.map((x) => x.impuesto).sort(), ["GANANCIAS", "IIBB"]);
+  assert.deepEqual(r.soloRegistro.map((x) => x.impuesto).sort(), ["IIBB"]);
+  // La retención de Ganancias de "OTRO AGENTE SA" no pasa por el banco: va aparte, no es diferencia.
+  assert.deepEqual(r.otrosAgentes.map((x) => x.impuesto), ["GANANCIAS"]);
   assert.equal(r.porImpuesto.IVA.diferencia, 12000);
   assert.equal(r.porImpuesto.LEY25413.diferencia, 0); // ARCA informó el 33% computable: coincide
   assert.equal(r.ok, false);
@@ -71,6 +73,51 @@ test("la conciliación fiscal va al papel de trabajo (PDF y hoja Fiscal en Excel
   const { hojas } = await leerXlsx(escribirXlsx(papelToHojas(papel, { fiscal })));
   const f = hojas.find((h) => h.nombre === "Fiscal");
   assert.ok(f);
-  assert.ok(f.rows.some((r) => r[0] === "Solo en el banco (reclamar)" && r[1] === "IVA"));
+  // Solo con SIRCREB, la percepción de IVA no tiene contra qué controlarse: no es "reclamar".
+  assert.ok(f.rows.some((r) => r[0] === "Sin registro para controlar" && r[1] === "IVA"));
+  assert.ok(!f.rows.some((r) => r[0] === "Solo en el banco (reclamar)"));
   assert.ok(f.rows.some((r) => r[0] === "Coincide" && r[1] === "Ingresos Brutos"));
+});
+
+test("lo que manda ARCANUM (API de Mis Retenciones): código de impuesto, anulaciones y lo que Mis Retenciones no informa", () => {
+  // Como lo devuelve GET /api/mis-retenciones/{cuit} de ARCANUM 2.6: el impuesto con su código y una
+  // descripción que no dice "IVA" (767 SICORE), y una anulación en negativo.
+  const body = { retenciones: [
+    { fecha: "2026-06-05", impuesto: "767 - SICORE - Retenciones y percepciones", codigoImpuesto: 767, regimen: "493", tipo: "Percepción", importe: 1500, cuitAgente: "30314159264", certificado: "1" },
+    { fecha: "2026-06-12", impuesto: "767 - SICORE - Retenciones y percepciones", codigoImpuesto: 767, regimen: "493", tipo: "Percepción", importe: 200, cuitAgente: "30314159264", certificado: "2" },
+    { fecha: "2026-06-20", impuesto: "767 - SICORE - Retenciones y percepciones", codigoImpuesto: 767, regimen: "493", tipo: "Percepción", importe: -200, cuitAgente: "30314159264", certificado: "3" },
+    { fecha: "2026-06-28", impuesto: "217 - Ganancias", codigoImpuesto: 217, regimen: "110", tipo: "Retención", importe: 4000.5, cuitAgente: "30271828183", certificado: "4" },
+  ] };
+  const regs = registrosDeArcanum(body);
+  assert.deepEqual(regs.map((r) => [r.impuesto, r.cents]), [["IVA", 150000], ["IVA", 20000], ["IVA", -20000], ["GANANCIAS", 400050]]);
+  assert.equal(impuestoDe("767 - SICORE - Retenciones y percepciones"), "IVA");
+  assert.equal(impuestoDe("217"), "GANANCIAS");
+  const banco = [
+    B("B1", "2026-06-05", -150000, "PERCEPCION IVA RG 2408"),
+    B("B2", "2026-06-03", -80000, "SIRCREB REGIMEN RECAUDACION"),
+    B("B3", "2026-06-10", -60000, "IMP LEY 25413 DEBITO"),
+  ];
+  const r = conciliarFiscal({ banco, clasificacion: Object.fromEntries(classifyAll(banco)), registros: regs, periodo: { desde: "2026-06-01", hasta: "2026-06-30" } });
+  assert.deepEqual(r.coinciden.map((c) => c.banco.id), ["B1"]);
+  // La anulación neta: IVA informado = 1.500 + 200 − 200.
+  assert.equal(r.porImpuesto.IVA.registro, 150000);
+  // IIBB y 25.413 no están en Mis Retenciones: no se piden reclamar, quedan "sin registro para controlar".
+  assert.deepEqual(r.sinControl.map((b) => b.impuesto).sort(), ["IIBB", "LEY25413"]);
+  assert.ok(!r.soloBanco.length);
+  assert.equal(r.porImpuesto.IIBB.sinRegistro, true);
+  assert.equal(r.porImpuesto.IIBB.diferencia, 0);
+  // La retención de Ganancias la hizo un cliente (otro agente): no se cruza con el banco ni es diferencia.
+  assert.deepEqual(r.otrosAgentes.map((x) => x.impuesto), ["GANANCIAS"]);
+  assert.ok(!r.soloRegistro.some((x) => x.impuesto === "GANANCIAS"));
+  // La anulación de IVA es del mismo agente que coincidió (el banco): sí queda para mirar.
+  assert.deepEqual(r.soloRegistro.map((x) => x.cents).sort(), [-20000, 20000]);
+});
+
+test("archivo a mano: una anulación resta; un reporte todo en negativo se da vuelta", () => {
+  const conAnulacion = [["Fecha", "Impuesto", "Importe retenido"], ["05/06/2026", "IVA", "1.500,00"], ["20/06/2026", "IVA", "-200,00"]];
+  assert.deepEqual(leerRegistrosFiscales(conAnulacion, { doc: "a" }).registros.map((r) => r.cents), [150000, -20000]);
+  const todoNegativo = [["Fecha", "Impuesto", "Importe retenido"], ["05/06/2026", "IVA", "-1.500,00"], ["20/06/2026", "IVA", "-200,00"]];
+  assert.deepEqual(leerRegistrosFiscales(todoNegativo, { doc: "a" }).registros.map((r) => r.cents), [150000, 20000]);
+  // Lo que trajo ARCANUM va tal cual (una sola anulación sigue siendo negativa).
+  assert.deepEqual(leerRegistrosFiscales([["Fecha", "Impuesto", "Importe retenido"], ["20/06/2026", "IVA", "-200,00"]], { doc: "a", signoTalCual: true }).registros.map((r) => r.cents), [-20000]);
 });

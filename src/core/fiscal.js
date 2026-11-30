@@ -24,8 +24,16 @@ const SINONIMOS = {
   certificado: ["NUMERO CERTIFICADO", "NRO CERTIFICADO", "N CERTIFICADO", "CERTIFICADO", "NUMERO DE CERTIFICADO", "NRO DE CERTIFICADO"],
 };
 
+// Códigos de impuesto de ARCA (los de Mis Retenciones). La API de Mis Retenciones manda solo el
+// código: 767 (SICORE) es IVA aunque su descripción no lo diga.
+const POR_CODIGO = { 30: "IVA", 216: "IVA", 767: "IVA", 10: "GANANCIAS", 11: "GANANCIAS", 217: "GANANCIAS", 218: "GANANCIAS", 787: "GANANCIAS" };
+/** Lo que cada registro permite controlar: Mis Retenciones no informa IIBB ni la ley 25.413. */
+const CUBRE = { arca: ["IVA", "GANANCIAS", "OTRO"], sircreb: ["IIBB"] };
+
 /** Impuesto a partir de un texto (descripción del impuesto o del régimen, o el código de ARCA). */
 export function impuestoDe(texto) {
+  const cod = String(texto ?? "").trim().match(/^(\d{1,4})(?:\s*[-–:]|\s*$)/);
+  if (cod && POR_CODIGO[Number(cod[1])]) return POR_CODIGO[Number(cod[1])];
   const t = normText(String(texto || ""));
   if (/25\.?413|DEBITOS? Y CREDITOS|CREDITOS? Y DEBITOS|IMP(UESTO)? S(OBRE)? (LOS )?(DEB|CRED)/.test(t)) return "LEY25413";
   if (/SIRCREB|INGRESOS BRUTOS|\bIIBB\b|\bI\.?B\.?\b|CONVENIO MULTILATERAL|RECAUDACION BANCARIA/.test(t)) return "IIBB";
@@ -54,7 +62,7 @@ export function detectarColumnasFiscal(rows) {
  * Registros fiscales (Mis Retenciones, SIRCREB…) → [{ id, fecha, cents, impuesto, tipo, agente, certificado, regimen }].
  * @param {{ origen?: string, impuestoPorDefecto?: string }} opts origen: "arca" | "sircreb" (SIRCREB es siempre IIBB)
  */
-export function leerRegistrosFiscales(rows, { headerRow, map, doc, origen = "arca", impuestoPorDefecto } = {}) {
+export function leerRegistrosFiscales(rows, { headerRow, map, doc, origen = "arca", impuestoPorDefecto, signoTalCual = false } = {}) {
   if (!map) {
     const det = detectarColumnasFiscal(rows);
     if (!det) throw new Error("No reconocí las columnas (fecha, importe e impuesto, régimen, agente o certificado). Indicalas una vez y queda guardado.");
@@ -72,12 +80,15 @@ export function leerRegistrosFiscales(rows, { headerRow, map, doc, origen = "arc
     const imp = porDefecto || impuestoDe(`${val(r, "impuesto")} ${val(r, "regimen")}`);
     const tipoT = normText(`${val(r, "tipo")} ${val(r, "regimen")} ${val(r, "impuesto")}`);
     out.push({
-      id: "F" + (out.length + 1), fecha, cents: Math.abs(c), impuesto: imp,
+      id: "F" + (out.length + 1), fecha, cents: c, impuesto: imp, fuente: porDefecto === "IIBB" ? "sircreb" : "arca",
       tipo: /PERCEP/.test(tipoT) ? "percepcion" : /RETEN|SIRCREB|RECAUD/.test(tipoT) || imp === "IIBB" ? "retencion" : "percepcion",
       agente: val(r, "agente"), agenteCuit: val(r, "agenteCuit").replace(/\D/g, ""), certificado: val(r, "certificado"), regimen: val(r, "regimen"),
       evidencia: { doc, row: i + 1 },
     });
   }
+  // Una anulación viene en negativo y resta. Si TODO el archivo viene en negativo, es la forma de
+  // mostrar del reporte (débitos): se dan vuelta. Lo que trajo ARCANUM va siempre tal cual.
+  if (!signoTalCual && out.length && out.every((r) => r.cents < 0)) for (const r of out) r.cents = -r.cents;
   return { registros: out, avisos, mapeo: map };
 }
 
@@ -93,6 +104,10 @@ export function conciliarFiscal({ banco, clasificacion, registros, cfg, periodo 
     // El banco cobra con signo negativo; una devolución (positiva) resta.
     .map(({ m, x }) => ({ id: m.id, fecha: m.fecha, cents: Math.abs(m.cents), impuesto: x[0], tipo: x[1], descripcion: m.descripcion, signo: m.cents < 0 ? 1 : -1, evidencia: m.evidencia }));
   const regs = registros.filter((r) => enPeriodo(r.fecha));
+  // Qué impuestos se pueden controlar con lo cargado: Mis Retenciones no informa Ingresos Brutos ni la
+  // ley 25.413. Lo que el banco cobró de un impuesto sin registro no es "no informado": no se controló.
+  const cubiertos = new Set(regs.map((r) => r.impuesto));
+  for (const r of regs) for (const k of CUBRE[r.fuente || "arca"] || []) cubiertos.add(k);
   const usadosR = new Set(), coinciden = [];
   for (const b of delBanco) {
     // Ley 25.413: Mis Retenciones puede informar el total o solo la parte computable como pago a cuenta.
@@ -102,16 +117,28 @@ export function conciliarFiscal({ banco, clasificacion, registros, cfg, periodo 
     if (r) { usadosR.add(r.id); coinciden.push({ banco: b, registro: r }); }
   }
   const usadosB = new Set(coinciden.map((c) => c.banco.id));
-  const soloBanco = delBanco.filter((b) => !usadosB.has(b.id)), soloRegistro = regs.filter((r) => !usadosR.has(r.id));
+  const sinControl = delBanco.filter((b) => !cubiertos.has(b.impuesto));
+  const soloBanco = delBanco.filter((b) => !usadosB.has(b.id) && cubiertos.has(b.impuesto));
+  // Mis Retenciones trae todo lo informado: también lo que retuvo un cliente al pagar o percibió un
+  // proveedor en una factura, que nunca pasa por el banco. Contra el extracto solo se cruza lo de
+  // agentes que son bancos: los que coincidieron con un débito o se llaman "banco". Si no se puede
+  // saber, las retenciones van aparte (el banco percibe; retiene SIRCREB, que es otro registro).
+  const agentesBanco = new Set(coinciden.map((c) => c.registro.agenteCuit).filter(Boolean));
+  const esDelBanco = (r) => r.fuente === "sircreb" || r.impuesto === "IIBB" || r.impuesto === "LEY25413" || (r.agenteCuit && agentesBanco.has(r.agenteCuit)) || /\bB(AN)?CO\b|BANK|BANCARI/.test(normText(r.agente || ""))
+    || (!agentesBanco.size && r.tipo !== "retencion");
+  const libresR0 = regs.filter((r) => !usadosR.has(r.id));
+  const soloRegistro = libresR0.filter(esDelBanco), otrosAgentes = libresR0.filter((r) => !esDelBanco(r));
   // Por impuesto: totales (un agente que informa el total del mes concilia acá).
   const porImpuesto = {};
   for (const k of new Set([...delBanco.map((b) => b.impuesto), ...regs.map((r) => r.impuesto)])) {
     const banco = delBanco.filter((b) => b.impuesto === k).reduce((s, b) => s + b.signo * b.cents, 0);
-    const registro = regs.filter((r) => r.impuesto === k).reduce((s, r) => s + r.cents, 0);
+    const registro = regs.filter((r) => r.impuesto === k && !otrosAgentes.includes(r)).reduce((s, r) => s + r.cents, 0);
     const libresB = soloBanco.filter((b) => b.impuesto === k).reduce((s, b) => s + b.signo * b.cents, 0);
     const libresR = soloRegistro.filter((r) => r.impuesto === k).reduce((s, r) => s + r.cents, 0);
     // La diferencia es lo que no se explicó (en ley 25.413 ARCA puede informar solo el 33% computable).
-    porImpuesto[k] = { nombre: IMPUESTOS[k], banco, registro, diferencia: libresB - libresR, totalCoincide: libresB !== 0 && libresB === libresR };
+    if (!banco && !registro && !libresB && !libresR) continue; // solo de otros agentes: nada que cruzar
+    const sinRegistro = !cubiertos.has(k);
+    porImpuesto[k] = { nombre: IMPUESTOS[k], banco, registro, diferencia: sinRegistro ? 0 : libresB - libresR, totalCoincide: !sinRegistro && libresB !== 0 && libresB === libresR, sinRegistro };
   }
   // Si el total del mes coincide, lo "suelto" de ese impuesto no es un problema: va como coincidencia por total.
   const porTotal = new Set(Object.entries(porImpuesto).filter(([, v]) => v.totalCoincide).map(([k]) => k));
@@ -120,6 +147,8 @@ export function conciliarFiscal({ banco, clasificacion, registros, cfg, periodo 
     soloBanco: soloBanco.filter((b) => !porTotal.has(b.impuesto)),
     soloRegistro: soloRegistro.filter((r) => !porTotal.has(r.impuesto)),
     coincidenPorTotal: [...porTotal],
+    sinControl, // cobrado por el banco, sin registro con qué controlarlo (p. ej. IIBB sin SIRCREB)
+    otrosAgentes, // informado por agentes que no son el banco (clientes, proveedores): no se cruza con el extracto
     ok: soloBanco.every((b) => porTotal.has(b.impuesto)) && soloRegistro.every((r) => porTotal.has(r.impuesto)),
   };
 }
@@ -156,12 +185,14 @@ export function registrosDeArcanum(body) {
     const cents = typeof imp === "number" ? Math.round(imp * 100) : parseMoneyCents(String(imp));
     if (!fecha || !cents) continue;
     const impT = `${pick(o, "impuesto", "descripcionImpuesto", "codigoImpuesto")} ${pick(o, "regimen", "descripcionRegimen", "codigoRegimen")}`;
-    const tipoT = normText(`${pick(o, "tipo", "tipoOperacion")} ${impT}`);
-    const impuesto = impuestoDe(impT);
+    const tipoT = normText(`${pick(o, "tipo", "tipoOperacion", "descripcionOperacion")} ${impT}`);
+    const codigo = Number(pick(o, "codigoImpuesto", "impuestoRetenido"));
+    const impuesto = POR_CODIGO[codigo] || impuestoDe(String(pick(o, "impuesto", "descripcionImpuesto")) || impT);
     out.push({
-      id: "A" + (out.length + 1), fecha, cents: Math.abs(cents), impuesto,
+      // El signo va tal cual: una anulación (negativa) resta.
+      id: "A" + (out.length + 1), fecha, cents, impuesto, fuente: "arca",
       tipo: /PERCEP/.test(tipoT) ? "percepcion" : /RETEN/.test(tipoT) || impuesto === "IIBB" ? "retencion" : "percepcion",
-      agente: String(pick(o, "agente", "denominacionAgente", "razonSocialAgente")).slice(0, 80), agenteCuit: String(pick(o, "cuitAgente", "agenteCuit")).replace(/\D/g, ""),
+      agente: String(pick(o, "agente", "denominacionAgente", "razonSocialAgente")).slice(0, 80), agenteCuit: String(pick(o, "cuitAgente", "agenteCuit", "cuitAgenteRetencion")).replace(/\D/g, ""),
       certificado: String(pick(o, "certificado", "numeroCertificado")).slice(0, 30), regimen: String(pick(o, "regimen", "descripcionRegimen")).slice(0, 80),
       evidencia: { doc: "ARCA (vía ARCANUM)" },
     });
