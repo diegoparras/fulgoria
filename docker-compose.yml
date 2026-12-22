@@ -1,15 +1,31 @@
-# Para correr Fulgoria local con Docker (o de referencia para EasyPanel).
-#   1) cp .env.example .env  y completá AUTH_PASSWORD (hash) + SESSION_SECRET
-#   2) docker compose up --build
+# Fulgoria con Docker Compose: local, o para hostings y paneles que importan compose (Coolify,
+# Dokploy, Portainer, EasyPanel en modo compose).
+#
+#   1) Usuario y contraseña: en un .env (cp .env.example .env) o en el entorno:
+#        AUTH_USER=admin  AUTH_PASSWORD=una-contraseña
+#   2) docker compose up -d        → http://localhost:3000
+#
+# SESSION_SECRET y DOCS_CLAVE no hacen falta: si no vienen, Fulgoria los genera la primera vez y
+# los guarda en el volumen (/data/.secretos). Respaldá el volumen: sin la clave no se leen los
+# documentos. Para compilar desde el código en vez de usar la imagen publicada: docker compose up --build
 services:
   fulgoria:
+    image: ghcr.io/diegoparras/fulgoria:latest
     build: .
-    image: fulgoria:latest
-    ports:
-      - "3000:3000"
-    env_file: .env
     restart: unless-stopped
-    # Modo estudio (PERSISTENCIA=on): la base y los documentos sobreviven a los reinicios.
+    ports:
+      - "${FULGORIA_BIND:-0.0.0.0}:${FULGORIA_PORT:-3000}:3000"
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      AUTH_ENABLED: ${AUTH_ENABLED:-true}
+      AUTH_USER: ${AUTH_USER:-}
+      AUTH_PASSWORD: ${AUTH_PASSWORD:-}
+      # Detrás de HTTPS (lo normal en un hosting): true. Solo para probar en http://localhost: false.
+      COOKIE_SECURE: ${COOKIE_SECURE:-true}
+      # Modo estudio: guarda clientes, cuentas, meses y documentos en /data.
+      PERSISTENCIA: ${PERSISTENCIA:-on}
     volumes:
       - fulgoria-data:/data
 

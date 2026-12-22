@@ -5,6 +5,19 @@ Formato basado en [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/) y
 [Versionado Semantico](https://semver.org/lang/es/). Cada deploy sube la version y agrega su
 seccion aca: sin ella el CI no publica la imagen.
 
+## [1.7.2] - 2026-12-22
+
+### Cambiado
+- **Lista para hostings administrados** (PikaPods, Railway, Elestio, Coolify, Dokploy): arranca solo
+  con usuario y contraseña. `SESSION_SECRET` y `DOCS_CLAVE` se generan al primer arranque si no
+  vienen, y quedan en `DATA_DIR/.secretos` (privados, nunca en los registros). La clave de los
+  documentos se genera solo en una instalacion nueva: una base que ya existia sin cifrar sigue igual.
+  Lo que venga en el entorno siempre manda, asi que las instalaciones actuales no cambian.
+- La imagen trae su chequeo de salud (`/api/health`).
+- `docker-compose.yml` usa la imagen publicada, activa el modo estudio y no exige `.env`.
+- La guia de despliegue (ingles y castellano) suma una seccion para hostings administrados con la
+  configuracion completa: imagen, puerto, volumen, chequeo de salud y variables.
+
 ## [1.7.1] - 2026-11-30
 
 ### Corregido

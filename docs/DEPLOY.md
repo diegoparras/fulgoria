@@ -28,11 +28,14 @@ cp .env.example .env
 AUTH_ENABLED=true
 AUTH_USER=diego
 AUTH_PASSWORD=your-password     # plain text, like Escriba/Fisherboy
-SESSION_SECRET=<paste from below>
 COOKIE_SECURE=true              # true behind HTTPS; false only for local http://
 ```
 
-`SESSION_SECRET` is the one value you must generate — it signs the session cookie:
+`SESSION_SECRET` (signs the session cookie) and `DOCS_CLAVE` (encrypts the documents) are
+**generated on first start** if you don't set them, and kept in `DATA_DIR/.secretos` (folder
+`0700`, files `0600`; never logged). `DOCS_CLAVE` is generated only on a fresh install: an existing
+unencrypted database stays unencrypted. Back up the volume: without the key, saved documents can't
+be read. To keep the key apart from the data (or with `ALMACENAMIENTO=s3`), set it yourself:
 
 ```bash
 openssl rand -hex 32
@@ -58,11 +61,12 @@ That's it. Node ≥ 18. To change the port, set `PORT` in the `.env`.
 
 ## 2. Docker / Compose
 
-With Docker Desktop (Windows/Mac) or any Docker host:
+With Docker Desktop (Windows/Mac) or any Docker host. The compose file uses the published image,
+turns on studio mode and keeps everything in a named volume:
 
 ```bash
-cp .env.example .env          # fill AUTH_PASSWORD + SESSION_SECRET (or AUTH_ENABLED=false)
-docker compose up --build     # → http://localhost:3000
+AUTH_USER=admin AUTH_PASSWORD=your-password docker compose up -d   # → http://localhost:3000
+# or put them in a .env (cp .env.example .env); `docker compose up --build` builds from source
 ```
 
 Single image, by hand:
@@ -85,6 +89,25 @@ docker rm -f fulgoria       # stop & remove
 
 > On Docker Desktop you serve plain `http://localhost`, so set `COOKIE_SECURE=false` (otherwise
 > the login cookie isn't sent and you can't stay logged in).
+
+---
+
+## 2b. Managed hosting (PikaPods, Railway, Elestio, Coolify, Dokploy…)
+
+Fulgoria is a single container with one volume, so any platform that runs a Docker image works.
+The whole setup:
+
+| Setting | Value |
+|---|---|
+| Image | `ghcr.io/diegoparras/fulgoria:latest` (multi‑arch) |
+| Port | `3000` (HTTP; put the platform's HTTPS in front) |
+| Volume | `/data` (database, documents and generated keys) |
+| Health check | `GET /api/health` → `200 {"ok":true}` (also built into the image) |
+| Required env | `AUTH_USER`, `AUTH_PASSWORD`, `PERSISTENCIA=on` |
+| Optional env | everything else in the [reference](#environment-reference) |
+
+No secrets to generate: `SESSION_SECRET` and `DOCS_CLAVE` are created on first start (see
+section 0). The image runs as an unprivileged user (`node`) and needs no extra capabilities.
 
 ---
 
@@ -220,7 +243,7 @@ output when supported, plain JSON otherwise).
 | `AUTH_ENABLED` | `true` | `false` serves the app with **no login** (local / private network). |
 | `AUTH_USER` | — | Username for the login. Required when `AUTH_ENABLED=true`. |
 | `AUTH_PASSWORD` | — | The login password, **plain text** (like Escriba/Fisherboy). Optionally a bcrypt hash (`node server.js --hash '…'`) if you'd rather not store it in clear. |
-| `SESSION_SECRET` | — | Secret that signs the session cookie. Use the same value on every replica. `openssl rand -hex 32`. |
+| `SESSION_SECRET` | generated | Secret that signs the session cookie. Empty → generated on first start and kept in `DATA_DIR/.secretos`. Set it (same value on every replica) if you run more than one. |
 | `SESSION_TTL_HOURS` | `12` | How long a login stays valid. |
 | `COOKIE_SECURE` | `true` | Send the session cookie only over HTTPS. Set `false` for local `http://`. |
 | `ESCRIBA_URL` | — | Destination of the **"Send to Escriba"** button. Empty → `/`. Set your Escriba's URL (or an internal path if same‑domain). |
@@ -228,7 +251,7 @@ output when supported, plain JSON otherwise).
 | `DATA_DIR` | `./data` (`/data` in the image) | Database and, with `disco`, documents. Mount a volume here. |
 | `ALMACENAMIENTO` | `disco` | `disco` or `s3` (R2 / S3 / MinIO) for documents. |
 | `S3_ENDPOINT`, `S3_REGION`, `S3_BUCKET`, `S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY`, `S3_PREFIJO` | — | Bucket settings for `ALMACENAMIENTO=s3`. |
-| `DOCS_CLAVE` | — | 32‑byte key (hex/base64) to encrypt documents with AES‑256‑GCM. Recommended. |
+| `DOCS_CLAVE` | generated (fresh install) | 32‑byte key (hex/base64) to encrypt documents with AES‑256‑GCM. Empty on a fresh install → generated and kept in `DATA_DIR/.secretos`. Set it yourself to keep it apart from the data. |
 | `BACKUP_HORAS` | `24` | Database backup interval (hours). `0` disables. |
 | `DOC_MAX_MB` | `25` | Maximum size of an uploaded document. |
 | `REVISION_INDEPENDIENTE` | `off` | `on`: whoever prepared a month cannot review it. |

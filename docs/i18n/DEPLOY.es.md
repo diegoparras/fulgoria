@@ -23,11 +23,15 @@ cp .env.example .env
 AUTH_ENABLED=true
 AUTH_USER=diego
 AUTH_PASSWORD=tu-contraseña      # texto plano, como Escriba/Fisherboy
-SESSION_SECRET=<pegá el de abajo>
 COOKIE_SECURE=true               # true detrás de HTTPS; false solo para http:// local
 ```
 
-El único valor que tenés que generar es `SESSION_SECRET` (firma la cookie de sesión):
+`SESSION_SECRET` (firma la cookie de sesión) y `DOCS_CLAVE` (cifra los documentos) **se generan
+solos al primer arranque** si no los ponés, y quedan en `DATA_DIR/.secretos` (carpeta `0700`,
+archivos `0600`; nunca salen en los registros). `DOCS_CLAVE` se genera solo en una instalación
+nueva: una base que ya existía sin cifrar sigue sin cifrar. Respaldá el volumen: sin la clave no se
+leen los documentos guardados. Para tener la clave aparte de los datos (o con `ALMACENAMIENTO=s3`),
+generala vos:
 
 ```bash
 openssl rand -hex 32
@@ -53,11 +57,11 @@ Eso es todo. Node ≥ 18. Para cambiar el puerto, seteá `PORT` en el `.env`.
 
 ## 2. Docker / Compose
 
-Con Docker Desktop (Windows/Mac) o cualquier host Docker:
+Con Docker Desktop (Windows/Mac) o cualquier host Docker. El compose usa la imagen publicada, activa el modo estudio y guarda todo en un volumen:
 
 ```bash
-cp .env.example .env          # completá AUTH_PASSWORD + SESSION_SECRET (o AUTH_ENABLED=false)
-docker compose up --build     # → http://localhost:3000
+AUTH_USER=admin AUTH_PASSWORD=tu-contraseña docker compose up -d   # → http://localhost:3000
+# o ponelos en un .env (cp .env.example .env); `docker compose up --build` compila desde el código
 ```
 
 Imagen sola, a mano:
@@ -80,6 +84,25 @@ docker rm -f fulgoria       # parar y borrar
 
 > En Docker Desktop servís `http://localhost` plano, así que poné `COOKIE_SECURE=false` (si no, la
 > cookie de login no se envía y no podés quedar logueado).
+
+---
+
+## 2b. Hostings administrados (PikaPods, Railway, Elestio, Coolify, Dokploy…)
+
+Fulgoria es un solo contenedor con un volumen: anda en cualquier plataforma que corra una imagen
+Docker. Toda la configuración:
+
+| Qué | Valor |
+|---|---|
+| Imagen | `ghcr.io/diegoparras/fulgoria:latest` (multi‑arquitectura) |
+| Puerto | `3000` (HTTP; delante va el HTTPS de la plataforma) |
+| Volumen | `/data` (base, documentos y claves generadas) |
+| Chequeo de salud | `GET /api/health` → `200 {"ok":true}` (también viene en la imagen) |
+| Variables obligatorias | `AUTH_USER`, `AUTH_PASSWORD`, `PERSISTENCIA=on` |
+| Opcionales | todo lo demás de la [referencia](#referencia-de-variables) |
+
+No hay secretos que generar: `SESSION_SECRET` y `DOCS_CLAVE` se crean al primer arranque (ver la
+sección 0). La imagen corre con un usuario sin privilegios (`node`).
 
 ---
 
@@ -215,7 +238,7 @@ estructurada si el modelo la admite; si no, JSON simple).
 | `AUTH_ENABLED` | `true` | `false` sirve la app **sin login** (local / red privada). |
 | `AUTH_USER` | — | Usuario del login. Requerido con `AUTH_ENABLED=true`. |
 | `AUTH_PASSWORD` | — | La contraseña del login, en **texto plano** (como Escriba/Fisherboy). Opcional: un hash bcrypt (`node server.js --hash '…'`) si preferís no dejarla en claro. |
-| `SESSION_SECRET` | — | Secreto que firma la cookie de sesión. Mismo valor en cada réplica. `openssl rand -hex 32`. |
+| `SESSION_SECRET` | se genera | Secreto que firma la cookie de sesión. Vacío → se genera al primer arranque y queda en `DATA_DIR/.secretos`. Si corrés más de una réplica, ponelo vos (el mismo en todas). |
 | `SESSION_TTL_HOURS` | `12` | Cuánto dura una sesión iniciada. |
 | `COOKIE_SECURE` | `true` | Envía la cookie solo por HTTPS. Poné `false` para `http://` local. |
 | `ESCRIBA_URL` | — | Destino del botón **"Enviar a Escriba"**. Vacío → `/`. Poné la URL de tu Escriba (o un path interno si están en el mismo dominio). |
@@ -223,7 +246,7 @@ estructurada si el modelo la admite; si no, JSON simple).
 | `DATA_DIR` | `./data` (`/data` en la imagen) | Base y, con `disco`, documentos. Montá un volumen acá. |
 | `ALMACENAMIENTO` | `disco` | `disco` o `s3` (R2 / S3 / MinIO) para los documentos. |
 | `S3_ENDPOINT`, `S3_REGION`, `S3_BUCKET`, `S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY`, `S3_PREFIJO` | — | Datos del bucket con `ALMACENAMIENTO=s3`. |
-| `DOCS_CLAVE` | — | Clave de 32 bytes (hex/base64) para cifrar los documentos con AES‑256‑GCM. Recomendada. |
+| `DOCS_CLAVE` | se genera (instalación nueva) | Clave de 32 bytes (hex/base64) para cifrar los documentos con AES‑256‑GCM. Vacía en una instalación nueva → se genera y queda en `DATA_DIR/.secretos`. Ponela vos para tenerla aparte de los datos. |
 | `BACKUP_HORAS` | `24` | Cada cuántas horas se copia la base. `0` lo desactiva. |
 | `DOC_MAX_MB` | `25` | Tamaño máximo de un documento subido. |
 | `REVISION_INDEPENDIENTE` | `off` | `on`: quien preparó un mes no puede revisarlo. |
