@@ -34,7 +34,6 @@ const PORT = Number(process.env.PORT || 3000);
 const AUTH_ENABLED = String(process.env.AUTH_ENABLED ?? "true").toLowerCase() === "true";
 const AUTH_USER = process.env.AUTH_USER || "";
 const AUTH_PASSWORD = process.env.AUTH_PASSWORD || ""; // hash bcrypt
-const SESSION_SECRET = process.env.SESSION_SECRET || "";
 const COOKIE_SECURE = String(process.env.COOKIE_SECURE ?? "true").toLowerCase() === "true";
 const TTL_MS = Number(process.env.SESSION_TTL_HOURS || 12) * 3600 * 1000;
 const COOKIE = "fulgoria_auth";
@@ -43,6 +42,12 @@ const ESCRIBA_URL = process.env.ESCRIBA_URL || ""; // destino de "Enviar a Escri
 // --- Persistencia del estudio (opcional) ---
 const PERSISTENCIA = String(process.env.PERSISTENCIA || "off").toLowerCase() === "on";
 const DATA_DIR = path.resolve(process.env.DATA_DIR || path.join(__dirname, "data"));
+// SESSION_SECRET y DOCS_CLAVE: los del entorno, o generados la primera vez y guardados en DATA_DIR
+// (ver server/secretos.js). Así un hosting la levanta sin correr openssl.
+const SECRETOS = require("./server/secretos.js").secretosIniciales({ dataDir: DATA_DIR, persistencia: PERSISTENCIA });
+const SESSION_SECRET = SECRETOS.sessionSecret;
+for (const a of SECRETOS.avisos) console.warn(`[fulgoria] ${a}`);
+if (SECRETOS.generados.length) console.log(`[fulgoria] Generé ${SECRETOS.generados.join(" y ")} y lo guardé en ${path.join(DATA_DIR, ".secretos")} (no se muestra). Respaldá ese volumen: sin la clave no se leen los documentos.`);
 
 // --- Federación opcional con Lockatus (el hub de identidad de la suite). Flag: local | federado.
 //     Default `local` → todo sigue exactamente como hoy (login propio del .env). ---
@@ -78,9 +83,9 @@ if (AUTH_ENABLED && AUTH_MODE === "federado" && (!SESSION_SECRET || !LK_ISSUER))
   process.exit(1);
 }
 if (AUTH_ENABLED && AUTH_MODE !== "federado" && (!AUTH_USER || !AUTH_PASSWORD || !SESSION_SECRET)) {
-  console.error("AUTH_ENABLED=true requiere AUTH_USER, AUTH_PASSWORD y SESSION_SECRET en el .env.");
+  console.error("AUTH_ENABLED=true requiere AUTH_USER y AUTH_PASSWORD en el entorno (o en el .env).");
   console.error("AUTH_PASSWORD puede ser tu contraseña en texto plano, o un hash bcrypt (node server.js --hash '…').");
-  console.error("Generá el SESSION_SECRET con:  openssl rand -hex 32");
+  if (!SESSION_SECRET) console.error(`Tampoco pude generar SESSION_SECRET en ${DATA_DIR}: pasalo por el entorno (openssl rand -hex 32) o dale permiso de escritura a esa carpeta.`);
   process.exit(1);
 }
 
@@ -109,7 +114,7 @@ if (PERSISTENCIA) {
     dataDir: DATA_DIR,
     almacenamiento: String(process.env.ALMACENAMIENTO || "disco").toLowerCase(),
     s3: { endpoint: process.env.S3_ENDPOINT, region: process.env.S3_REGION || "auto", bucket: process.env.S3_BUCKET, accessKeyId: process.env.S3_ACCESS_KEY_ID, secretAccessKey: process.env.S3_SECRET_ACCESS_KEY, prefijo: process.env.S3_PREFIJO || "" },
-    clave: process.env.DOCS_CLAVE || "",
+    clave: SECRETOS.docsClave,
     backupHoras: Number(process.env.BACKUP_HORAS ?? 24),
     revisionIndependiente: String(process.env.REVISION_INDEPENDIENTE || "off").toLowerCase() === "on",
   });
